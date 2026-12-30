@@ -1,0 +1,231 @@
+# firewalld-web
+
+使用 Rust 构建的服务器防火墙 Web 管理面板（**FW Admin**），统一管理 **ufw / firewalld / iptables（含 nftables 兼容层）**，支持入站/出站精确控制、临时规则自动到期、操作审计、多用户登录与默认 HTTPS 访问。
+
+前端为原生 HTML / CSS / JavaScript（无 Node 构建步骤），编译时嵌入二进制，最终产物是**单个静态可执行文件**。
+
+## 功能特性
+
+- **入站 / 出站规则管理**：动作（允许 / 拒绝 / 丢弃）、协议（TCP / UDP / ICMP / 全部）、端口或端口范围、源地址、目的地址（IP / CIDR / any，支持 IPv6）、可选网卡接口、备注。
+- **规则有效期**：创建或编辑规则时可选择 `永久`、`1 小时`、`1 天`、`7 天` 或自定义时间。临时规则到期后由后台任务自动禁用、从防火墙后端移除并记录审计日志。
+- **默认策略**：入站 / 出站默认策略可在界面中修改并立即应用到后端；可启用 / 停用防火墙后端。
+- **审计日志**：登录、退出、登录失败、密码修改、用户管理、规则增删改、启停、到期清理、默认策略修改、防火墙启停等所有操作均有记录，包含操作人、客户端 IP、时间、结果与结构化详情；支持按时间范围、操作类型、关键字筛选与分页。
+- **用户与认证**：Argon2id 密码哈希、会话 Cookie（HttpOnly + Secure + SameSite=Strict）、登录失败限流、强制密码强度、管理员 / 操作员两种角色、修改密码后注销其他会话。
+- **默认 HTTPS**：首次启动（`--init`）自动生成自签名 TLS 证书，服务仅监听 HTTPS（默认 `0.0.0.0:8443`），启用 HSTS / CSP 等安全响应头，支持 HTTP/2。可替换为自己的证书。
+- **自动适配后端**：按 `ufw → firewalld → iptables` 顺序自动探测；也可通过配置或环境变量指定；非 Linux 环境或不指定时使用 `mock` 模拟后端（便于本地开发演示）。
+
+## 页面一览
+
+| 页面 | 说明 |
+| --- | --- |
+| 登录页 | 账号密码登录，展示 HTTPS 已启用状态 |
+| 仪表盘 | 规则统计、临时规则到期提醒、后端与默认策略概览、最近操作 |
+| 入站 / 出站规则 | 规则列表、搜索筛选、启停开关、编辑、删除 |
+| 新建 / 编辑规则 | 方向、动作、协议、端口、地址、网卡、有效期与实时规则预览 |
+| 审计日志 | 时间范围 / 操作类型 / 关键字筛选、分页、变更详情面板 |
+| 用户设置 | 修改密码、用户管理（管理员） |
+| 系统设置 | 默认策略、防火墙启停、运行信息与目录 |
+
+## 防火墙后端说明
+
+| 后端 | 规则实现 | 默认策略 | 启用 / 停用 |
+| --- | --- | --- | --- |
+| `ufw` | `ufw allow/deny/reject in/out ...`（含 comment） | `ufw default allow/deny incoming/outgoing` | `ufw --force enable/disable` |
+| `firewalld` | `firewall-cmd --permanent --add-rich-rule=...` + `--reload` | `public` zone target `ACCEPT` / `DROP` | `systemctl start/stop firewalld` |
+| `iptables` | 自有链 `FWEB_IN`（挂 INPUT）/ `FWEB_OUT`（挂 OUTPUT），不触碰系统已有规则；IPv6 规则自动使用 `ip6tables`；在 nftables 系统上通过 `iptables` 兼容层生效 | `iptables -P INPUT/OUTPUT ACCEPT/DROP` | 挂载 / 卸载跳转并同步规则 |
+| `mock` | 仅记录日志，用于本地开发与演示 | 内存状态 | 内存状态 |
+
+> 说明：`ufw` 的 `deny` 对应界面上的“丢弃”（静默丢弃），`reject` 对应“拒绝”。`firewalld` 的默认策略是 zone target（入站、出站共用），因此界面上显示的出站策略与入站一致；`iptables` 后端在重启后由服务启动时的 `sync` 自动重建 `FWEB_IN` / `FWEB_OUT` 链与规则（本地规则库 `data/rules.json` 为准）。
+
+## 安装与运行
+
+所有运行文件位于 `/opt/apps/firewalld-web` 下：
+
+```text
+/opt/apps/firewalld-web/
+├── bin/firewalld-web                # 单一可执行文件（前端资源已内嵌）
+├── config/
+│   ├── config.json                  # 监听地址、端口、扫描间隔等
+│   ├── users.json                   # 用户（Argon2id 哈希），权限 0600
+│   ├── settings.json                # 默认策略
+│   ├── initial_admin_password       # 首次初始化生成，修改密码后自动删除
+│   └── tls/{cert.pem,key.pem}       # HTTPS 证书（不存在时自动生成自签名）
+├── data/
+│   ├── rules.json                   # 规则库
+│   └── audit/audit.jsonl            # 审计日志（JSON Lines）
+├── logs/app.log                     # 运行日志
+└── run/                             # 运行期文件
+```
+
+systemd 服务文件：`/etc/systemd/system/firewalld-web.service`，安装后默认 `enable` 并启动（开机自启动）。
+
+### 1. deb 包（Ubuntu 18.04+ / Debian 系）
+
+```bash
+sudo dpkg -i firewalld-web_<version>_amd64.deb     # 或 _arm64.deb / _armhf.deb
+```
+
+- 安装脚本会执行 `--init`（创建目录、配置、证书、管理员账号）并启动服务。
+- 卸载：`sudo dpkg -r firewalld-web`（保留 `/opt/apps/firewalld-web` 数据）；彻底删除：`sudo dpkg -P firewalld-web`。
+
+### 2. rpm 包（CentOS 7+ / RHEL / Rocky / Alma / Fedora 系）
+
+```bash
+sudo rpm -ivh firewalld-web-<version>-1.x86_64.rpm     # 或 .aarch64.rpm
+# 升级：sudo rpm -Uvh firewalld-web-<version>-1.x86_64.rpm
+# 卸载：sudo rpm -e firewalld-web（同时删除 /opt/apps/firewalld-web）
+```
+
+### 3. 通用 tar.gz（内含 `install.sh` / `uninstall.sh`）
+
+```bash
+tar -xzf firewalld-web-<version>-linux-amd64.tar.gz
+cd firewalld-web-<version>-linux-amd64
+sudo ./install.sh          # 安装到 /opt/apps/firewalld-web，注册并启动 systemd 服务
+sudo ./uninstall.sh        # 卸载程序与 service，保留配置与数据
+sudo ./uninstall.sh --purge  # 同时删除 /opt/apps/firewalld-web
+```
+
+### 首次登录
+
+1. 浏览器访问 `https://<服务器IP>:8443`（自签名证书首次访问需手动信任）。
+2. 用户名 `admin`，初始密码：
+   - 安装脚本 / `--init` 输出中打印；
+   - 同时保存在 `/opt/apps/firewalld-web/config/initial_admin_password`（仅 root 可读）。
+3. **首次登录后请立即在「用户设置」中修改密码**，修改后初始密码文件会被自动删除。
+
+### 使用自己的证书
+
+将证书与私钥覆盖到 `/opt/apps/firewalld-web/config/tls/cert.pem` 与 `key.pem`（PEM 格式，私钥权限 0600），然后 `systemctl restart firewalld-web`。若需使用 443 端口，修改 `config.json` 的 `https_port` 后重启服务。
+
+### 防火墙本身放行管理端口
+
+面板不会自动修改所在机器的防火墙来放行自身端口（避免意外改动）。如果后端处于“拒绝入站”默认策略，请先在面板中添加一条允许访问管理端口的入站规则：
+
+- 协议 TCP，端口 `8443`（或你修改后的端口），源地址填管理机 IP 或网段，动作为“允许”。
+
+## 配置
+
+`/opt/apps/firewalld-web/config/config.json`（不存在时自动写入默认值）：
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `listen` | `0.0.0.0` | 监听地址 |
+| `https_port` | `8443` | HTTPS 端口 |
+| `session_ttl_hours` | `12` | 登录会话有效期（小时） |
+| `sweep_interval_secs` | `30` | 临时规则到期扫描间隔（秒） |
+| `audit_retention_days` | `365` | 审计日志保留天数 |
+| `backend` | `auto` | `auto` / `ufw` / `firewalld` / `iptables` / `mock` |
+
+环境变量：`FWEB_HOME`（运行目录）、`FWEB_PORT`、`FWEB_BIND`、`FWEB_BACKEND`、`FWEB_ADMIN_PASSWORD`（首次初始化时指定管理员密码，避免使用随机密码）。
+
+命令行参数：
+
+```text
+firewalld-web [--home <目录>] [--port <端口>] [--bind <地址>] [--init] [--version] [--help]
+```
+
+## 审计与安全设计
+
+- 所有写操作接口要求自定义请求头 `X-Requested-With: XMLHttpRequest`，配合 `SameSite=Strict` 的会话 Cookie 防御 CSRF。
+- 会话 Cookie 仅 `HttpOnly; Secure; SameSite=Strict`，会话保存在内存中，服务重启后需重新登录。
+- 同一 IP + 用户名连续 5 次登录失败锁定 5 分钟；失败与锁定均写入审计。
+- 密码使用 Argon2id 哈希；新密码要求 8-128 位且同时包含字母与数字。
+- 静态资源响应带 CSP（`script-src 'self'`，禁止内联脚本）、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、HSTS。
+- 角色权限：`admin` 可管理用户、系统设置与防火墙启停；`operator` 可管理规则与查看审计；不能删除 / 降级最后一个管理员，不能删除当前登录账号。
+- 每次规则变更都会先应用到防火墙后端，成功后再持久化并写审计；后端应用失败会回滚并记录失败审计。
+- 审计日志写入 `data/audit/audit.jsonl`（追加写），并同步输出到 `logs/app.log` 与 systemd journal。
+
+## API 概览
+
+统一响应信封：`{ "success": bool, "data": any, "error": string|null }`。除 `/api/meta`、`/api/auth/login` 外均需登录（Cookie）。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/meta` | 公开元信息（版本） |
+| POST | `/api/auth/login` / `/api/auth/logout` | 登录 / 退出 |
+| GET | `/api/auth/me` | 当前用户 |
+| POST | `/api/auth/change-password` | 修改自己的密码 |
+| GET / POST | `/api/rules` | 规则列表（可按 direction 等筛选）/ 新建规则 |
+| GET / PUT / DELETE | `/api/rules/{id}` | 获取 / 修改 / 删除规则 |
+| POST | `/api/rules/{id}/toggle` | 启用 / 禁用规则 `{ "enabled": bool }` |
+| GET | `/api/audit` | 审计查询：`range=today\|7d\|30d\|all`、`action`、`q`、`page`、`page_size`，或 `from`/`to` 时间戳 |
+| GET | `/api/status` / `/api/dashboard` | 状态 / 仪表盘聚合数据 |
+| GET / PUT | `/api/settings` | 获取 / 修改默认策略（管理员） |
+| POST | `/api/firewall/toggle` | 启用 / 停用防火墙后端（管理员） |
+| GET / POST | `/api/users` | 用户列表 / 新建用户（管理员） |
+| PUT / DELETE | `/api/users/{id}` | 修改角色或重置密码 / 删除用户（管理员） |
+
+## 构建与发布
+
+### GitHub Actions
+
+工作流位于 `.github/workflows/release.yml`：
+
+- **Tag 触发**：推送 `v*` 标签（如 `git tag v0.1.0 && git push origin v0.1.0`）自动测试、交叉编译并创建 GitHub Release，附带全部安装包。
+- **手动触发**：Actions → Build and Release → Run workflow，可填写可选版本号（留空为 `0.0.0-dev.<run_number>`），产物上传为 workflow artifacts（不创建 Release）。
+- 构建使用 `cross` + musl 静态链接（x86_64 / aarch64 / armv7），静态二进制同时兼容 Ubuntu 18.04+（glibc）与 CentOS 7+（glibc 2.17），无需担心发行版库版本差异。
+
+每次运行产出（每个架构）：
+
+| 产物 | 架构 | 适用 |
+| --- | --- | --- |
+| `firewalld-web_<ver>_amd64.deb` / `_arm64.deb` / `_armhf.deb` | x86 / arm64 / armv7 | Ubuntu 18.04+ 等 deb 系 |
+| `firewalld-web-<ver>-1.x86_64.rpm` / `.aarch64.rpm` | x86 / arm64 | CentOS 7+ 等 rpm 系 |
+| `firewalld-web-<ver>-linux-amd64.tar.gz` / `-arm64.tar.gz` / `-armv7.tar.gz` | x86 / arm64 / armv7 | 通用（含 install.sh / uninstall.sh） |
+
+### 本地开发
+
+```bash
+# 运行测试（45+ 单元测试：校验、后端命令构造、到期清理、审计、认证等）
+cargo test
+
+# 本地启动（自动使用 mock 后端；Windows 下默认目录为 ./dev-home）
+FWEB_ADMIN_PASSWORD=Admin1234 cargo run -- --home ./dev-home --port 8443
+
+# 打开 https://127.0.0.1:8443 登录（admin / Admin1234）
+```
+
+### 本地打包（Linux）
+
+```bash
+cargo build --release --target x86_64-unknown-linux-musl
+BIN=target/x86_64-unknown-linux-musl/release/firewalld-web
+bash packaging/build-deb.sh "$BIN" amd64 0.1.0 dist
+bash packaging/build-rpm.sh "$BIN" x86_64 0.1.0 dist
+bash packaging/build-tarball.sh "$BIN" amd64 0.1.0 dist
+```
+
+## 项目结构
+
+```text
+src/
+├── main.rs            # CLI、启动流程、HTTPS 服务循环、后台扫描任务
+├── config.rs          # 目录布局与配置
+├── models.rs          # 枚举与数据模型（Rule / User / Settings）
+├── rules.rs           # 规则校验、归一化与持久化存储
+├── service.rs         # 规则/设置/防火墙的业务编排（应用后端 → 持久化 → 审计）
+├── firewall/          # 后端抽象与 ufw / firewalld / iptables / mock 实现
+├── audit.rs           # 审计日志（JSONL + 内存索引 + 查询 + 清理）
+├── auth.rs            # Argon2、会话、登录限流、Cookie 与认证提取器
+├── users.rs           # 用户存储与初始管理员创建
+├── tls.rs             # 自签名证书生成与 rustls 配置
+├── api/               # REST 处理器（auth / rules / audit / users / system）与安全中间件
+├── web.rs             # 内嵌前端静态资源服务
+└── ...
+web/                   # 前端（index.html、css/、js/、js/pages/）
+packaging/             # systemd 服务、deb/rpm/tar.gz 构建脚本、rpm spec
+.github/workflows/     # GitHub Actions 发布流水线
+```
+
+## 已知说明与限制
+
+- 规则按“入库顺序”追加到后端，后端本身按各自语义匹配（例如 iptables 以先匹配为准）；如需调整优先级请在对应后端中管理。
+- `firewalld` 默认策略通过 `public` zone 的 target 实现，入站与出站共用同一 target。
+- `iptables` 后端的“启用 / 停用”控制 `FWEB_IN` / `FWEB_OUT` 跳转链；不会改动系统已有的其他规则。
+- 会话保存在进程内存中，服务重启后需要重新登录。
+- 面板自身端口的放行不会自动写入防火墙，请按上文说明手动添加规则。
+
+## License
+
+MIT

@@ -1,0 +1,142 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（可选，例如 0.2.0；留空则使用 0.0.0-dev.<运行编号>）'
+        required: false
+        default: ''
+      prerelease:
+        description: '标记为预发布版本（仅 tag 触发的 Release 生效）'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  BIN_NAME: firewalld-web
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cargo test
+        run: cargo test --locked
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: test
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 18.04+（deb）、CentOS 7+（rpm）、通用 tar.gz
+          - target: x86_64-unknown-linux-musl
+            deb_arch: amd64
+            rpm_arch: x86_64
+            tar_arch: amd64
+          - target: aarch64-unknown-linux-musl
+            deb_arch: arm64
+            rpm_arch: aarch64
+            tar_arch: arm64
+          # armv7 仅需 deb（armhf）与 tar.gz；musl 静态链接保证跨发行版兼容
+          - target: armv7-unknown-linux-musleabihf
+            deb_arch: armhf
+            rpm_arch: ''
+            tar_arch: armv7
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          elif [ -n "${{ inputs.version }}" ]; then
+            VERSION="${{ inputs.version }}"
+            VERSION="${VERSION#v}"
+          else
+            VERSION="0.0.0-dev.${{ github.run_number }}"
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved version: ${VERSION}"
+
+      - name: Add Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Set up QEMU (cross-arch compilation)
+        if: matrix.target != 'x86_64-unknown-linux-musl'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Install cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Build binary (musl static)
+        env:
+          FWEB_VERSION: ${{ steps.version.outputs.version }}
+        run: cross build --release --locked --target ${{ matrix.target }}
+
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm
+
+      - name: Package (deb / rpm / tar.gz)
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/${BIN_NAME}"
+          mkdir -p dist
+          bash packaging/build-deb.sh "${BIN}" "${{ matrix.deb_arch }}" "${VERSION}" dist
+          if [ -n "${{ matrix.rpm_arch }}" ]; then
+            bash packaging/build-rpm.sh "${BIN}" "${{ matrix.rpm_arch }}" "${VERSION}" dist
+          fi
+          bash packaging/build-tarball.sh "${BIN}" "${{ matrix.tar_arch }}" "${VERSION}" dist
+          ls -lh dist
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: firewalld-web-${{ matrix.tar_arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download all packages
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List packages
+        run: ls -lh dist
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          prerelease: ${{ inputs.prerelease == true }}
+          fail_on_unmatched_files: true

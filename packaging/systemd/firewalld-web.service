@@ -1,0 +1,21 @@
+[Unit]
+Description=firewalld-web - Firewall Web Console (ufw / firewalld / iptables)
+Documentation=https://github.com/
+After=network-online.target local-fs.target ufw.service firewalld.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 需要 root 权限调用 ufw / firewall-cmd / iptables / ip6tables
+User=root
+Environment=FWEB_HOME=/opt/apps/firewalld-web
+ExecStart=/opt/apps/firewalld-web/bin/firewalld-web --home /opt/apps/firewalld-web
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65535
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=firewalld-web
+
+[Install]
+WantedBy=multi-user.target
