@@ -1,6 +1,19 @@
-/* API 封装：统一附带 CSRF 校验头，解包 { success, data, error } 响应信封 */
+/* API 封装：统一附带 CSRF 校验头，解包 { success, data, error } 响应信封。
+   所有地址均相对于当前页面所在目录解析，因此同时支持根路径部署与
+   Nginx 子路径反向代理（例如 https://example.com/firewall/）。 */
 (function () {
   const FW = (window.FW = window.FW || {});
+
+  // 应用根地址（始终以 / 结尾）：
+  //   根路径部署        → https://host:8443/
+  //   子路径 /firewall/ → https://host/firewall/
+  const BASE = (function () {
+    try {
+      return new URL('./', document.baseURI).href;
+    } catch (e) {
+      return location.href.replace(/[?#].*$/, '').replace(/[^/]*$/, '');
+    }
+  })();
 
   class ApiError extends Error {
     constructor(message, status) {
@@ -23,9 +36,11 @@
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
+    // 调用方统一以 /api/... 书写，这里去掉开头的 / 后拼接到当前应用根地址，避免写死站点根路径
+    const rel = String(url).replace(/^\/+/, '');
     let res;
     try {
-      res = await fetch(url, opts);
+      res = await fetch(BASE + rel, opts);
     } catch (e) {
       throw new ApiError('网络错误：无法连接到服务器', 0);
     }
@@ -47,6 +62,7 @@
 
   FW.api = {
     ApiError,
+    baseUrl: () => BASE,
     get: (url) => request('GET', url),
     post: (url, body) => request('POST', url, body === undefined ? {} : body),
     put: (url, body) => request('PUT', url, body === undefined ? {} : body),

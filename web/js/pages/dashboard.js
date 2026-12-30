@@ -98,7 +98,7 @@
                   <div><dt>后端引擎</dt><dd>${ui.esc(b.display_name)}</dd></div>
                   <div><dt>入站默认策略</dt><dd>${ui.badgePolicy(inb)} <span class="hint" style="display:inline;margin-left:6px">未命中规则的入站流量</span></dd></div>
                   <div><dt>出站默认策略</dt><dd>${ui.badgePolicy(outb)} <span class="hint" style="display:inline;margin-left:6px">未命中规则的出站流量</span></dd></div>
-                  <div><dt>管理地址</dt><dd class="mono">${ui.esc(location.origin)}</dd></div>
+                  <div><dt>管理地址</dt><dd class="mono">${ui.esc(FW.api.baseUrl())}</dd></div>
                   <div><dt>已运行</dt><dd>${ui.esc(ui.uptime(d.started_at, d.server_time))}</dd></div>
                 </dl>
                 <div class="card-foot-link"><a class="link" href="#/settings">前往系统设置 ${ui.icon('chevronRight', 14)}</a></div>
