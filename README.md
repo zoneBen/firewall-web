@@ -14,6 +14,7 @@
 - **默认 HTTPS**：首次启动（`--init`）自动生成自签名 TLS 证书，服务仅监听 HTTPS（默认 `0.0.0.0:8443`），启用 HSTS / CSP 等安全响应头，支持 HTTP/2。可替换为自己的证书。
 - **自动适配后端**：按 `ufw → firewalld → iptables` 顺序自动探测；也可通过配置或环境变量指定；非 Linux 环境或不指定时使用 `mock` 模拟后端（便于本地开发演示）。
 - **Nginx 反向代理 / 子路径部署**：前端资源与 API 请求全部使用相对路径，可直接被 Nginx 代理到任意子路径（如 `https://fw.example.com/firewall/`）；受信任代理转发的 `X-Forwarded-For` / `X-Real-IP` 会用于记录真实客户端 IP。
+- **规则批量导入导出**：入站 / 出站规则可一键导出为 JSON、从 JSON 批量导入（逐条校验、自动去重、跳过已过期规则并给出结果报告）；同时提供 CLI 子命令（`export-rules` / `import-rules [--dry-run]`）与 REST API，便于批量部署与服务器迁移。
 
 ## 页面一览
 
@@ -21,7 +22,7 @@
 | --- | --- |
 | 登录页 | 账号密码登录，展示 HTTPS 已启用状态 |
 | 仪表盘 | 规则统计、临时规则到期提醒、后端与默认策略概览、最近操作 |
-| 入站 / 出站规则 | 规则列表、搜索筛选、启停开关、编辑、删除 |
+| 入站 / 出站规则 | 规则列表、搜索筛选、启停开关、编辑、删除、一键导入 / 导出 |
 | 新建 / 编辑规则 | 方向、动作、协议、端口、地址、网卡、有效期与实时规则预览 |
 | 审计日志 | 时间范围 / 操作类型 / 关键字筛选、分页、变更详情面板 |
 | 用户设置 | 修改密码、用户管理（管理员） |
@@ -142,6 +143,71 @@ server {
 
 - 协议 TCP，端口 `8443`（或你修改后的端口），源地址填管理机 IP 或网段，动作为“允许”。
 
+## 规则批量导入导出
+
+### 网页一键操作
+
+- **导出**：进入「入站规则」或「出站规则」页面，点击头部「导出」，浏览器会下载 `firewalld-web-rules-<时间戳>.json`，内容包含**全部入站与出站规则**（含临时规则到期时间与启用状态）。
+- **导入**：点击「导入」选择 JSON 文件，弹窗先展示解析统计（总数、入站 / 出站、临时规则、已禁用、已过期数量），确认后逐条校验并立即应用到防火墙后端，完成后展示结果报告（新增 / 跳过重复 / 跳过过期 / 失败及失败原因明细）。
+
+### 导出文件格式
+
+```json
+{
+  "format": "firewalld-web-rules",
+  "version": 1,
+  "exported_at": 1798600000,
+  "exported_by": "admin",
+  "rules": [
+    {
+      "direction": "inbound",
+      "action": "allow",
+      "protocol": "tcp",
+      "source": "192.168.1.0/24",
+      "destination": "any",
+      "port_start": 22,
+      "port_end": 22,
+      "comment": "临时调试 SSH 来源",
+      "expires_at": 1798686400,
+      "enabled": true
+    }
+  ]
+}
+```
+
+- `direction`：`inbound` / `outbound`；`action`：`allow` / `reject` / `drop`；`protocol`：`tcp` / `udp` / `icmp` / `all`。
+- `source` / `destination`：`any`、IP 或 CIDR；`port_start` / `port_end` 省略表示全部端口；`interface` 可选；`expires_at`（Unix 秒）省略表示永久；`enabled` 默认 `true`，设为 `false` 时导入为禁用状态（仅入库、不写入后端）。
+- 导入同时兼容直接给出的规则数组（`[{ ... }, ...]`）；单个文件最多 2000 条，接口请求体上限 1 MiB。
+
+### 导入语义
+
+- 逐条校验（地址、端口范围、协议与端口组合等），非法规则仅记录错误，不影响其他规则。
+- **去重**：与现有规则或同一文件中前面的规则在「方向、动作、协议、源地址、目的地址、端口、网卡、备注」上完全一致时自动跳过（临时规则的到期时间不参与比较）。
+- **已过期**：`expires_at` 不晚于当前时间的临时规则自动跳过。
+- 通过校验且未重复的规则立即应用到防火墙后端并落盘（`data/rules.json`）；持久化失败时回滚本次新增并返回错误。
+- 每次导入 / 导出都会写入一条审计记录（操作类型「导入规则」/「导出规则」；导入结果按情况记为成功 / 部分成功 / 失败，详情包含各项计数、新增规则 ID 与失败明细）。
+
+### 命令行（CLI）
+
+二进制自带导入 / 导出子命令，直接操作 `--home` 目录（默认 `/opt/apps/firewalld-web`），无需登录；在服务器上通常需要 root 权限以调用防火墙后端并写入数据目录：
+
+```bash
+# 导出全部规则到文件（审计操作人记为 cli）
+sudo /opt/apps/firewalld-web/bin/firewalld-web export-rules --output /root/rules.json
+
+# 仅导出某个方向；不指定 --output 时输出到标准输出（纯 JSON，可直接重定向或管道处理）
+sudo /opt/apps/firewalld-web/bin/firewalld-web export-rules --direction inbound > inbound.json
+
+# 预演导入：只输出统计与校验错误，不修改任何数据、不写后端、不写审计
+sudo /opt/apps/firewalld-web/bin/firewalld-web import-rules /root/rules.json --dry-run
+
+# 正式导入（存在失败规则时退出码为 1，便于脚本判断）
+sudo /opt/apps/firewalld-web/bin/firewalld-web import-rules /root/rules.json
+```
+
+- 参数：全局 `--home <目录>`（可放在子命令前后）；`export-rules [--output/-o <文件>] [--direction/-d all|inbound|outbound]`；`import-rules <文件> [--dry-run]`。
+- 批量部署示例：在模板机导出 `rules.json`，分发到其他服务器执行 `import-rules rules.json` 即可；文件格式错误时退出码同样为 1，并在审计中记录失败原因。临时规则的 `expires_at` 是绝对时间，导入时已过期会被自动跳过。
+
 ## 配置
 
 `/opt/apps/firewalld-web/config/config.json`（不存在时自动写入默认值）：
@@ -189,6 +255,8 @@ firewalld-web [--home <目录>] [--port <端口>] [--bind <地址>] [--init] [--
 | GET / POST | `/api/rules` | 规则列表（可按 direction 等筛选）/ 新建规则 |
 | GET / PUT / DELETE | `/api/rules/{id}` | 获取 / 修改 / 删除规则 |
 | POST | `/api/rules/{id}/toggle` | 启用 / 禁用规则 `{ "enabled": bool }` |
+| GET | `/api/rules/export` | 导出规则 JSON 附件（`direction=all\|inbound\|outbound`，默认全部） |
+| POST | `/api/rules/import` | 批量导入规则：`{ "filename": "rules.json", "content": "<文件内容>" }`，返回导入结果统计与错误明细 |
 | GET | `/api/audit` | 审计查询：`range=today\|7d\|30d\|all`、`action`、`q`、`page`、`page_size`，或 `from`/`to` 时间戳 |
 | GET | `/api/status` / `/api/dashboard` | 状态 / 仪表盘聚合数据 |
 | GET / PUT | `/api/settings` | 获取 / 修改默认策略（管理员） |
@@ -217,7 +285,7 @@ firewalld-web [--home <目录>] [--port <端口>] [--bind <地址>] [--init] [--
 ### 本地开发
 
 ```bash
-# 运行测试（45+ 单元测试：校验、后端命令构造、到期清理、审计、认证等）
+# 运行测试（54 个单元测试：校验、后端命令构造、到期清理、导入导出、审计、认证等）
 cargo test
 
 # 本地启动（自动使用 mock 后端；Windows 下默认目录为 ./dev-home）

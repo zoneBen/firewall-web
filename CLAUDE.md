@@ -12,7 +12,7 @@
 3. **验证清单**（Rust 改动）：
    - `cargo +stable-x86_64-pc-windows-msvc fmt`（保持 rustfmt 格式）
    - `cargo +stable-x86_64-pc-windows-msvc clippy --all-targets`（应无警告）
-   - `cargo +stable-x86_64-pc-windows-msvc test`（当前 47 个测试应全部通过）
+   - `cargo +stable-x86_64-pc-windows-msvc test`（当前 54 个测试应全部通过）
    - 涉及发布行为时再跑 `cargo +stable-x86_64-pc-windows-msvc build --release`
 4. **验证清单**（前端 / 交互改动）：用 mock 后端启动本地服务后实际操作验证：
    ```bash
@@ -26,6 +26,7 @@
 
 - 本机默认 Rust 工具链是 `stable-x86_64-pc-windows-gnu`，其链接器缺少 `libgcc_eh` 会链接失败；**一律使用 `cargo +stable-x86_64-pc-windows-msvc ...`**（已安装 VS 2022 生成工具）。
 - 非 Linux 环境没有 `ufw` / `firewall-cmd` / `iptables`，后端自动探测会落到 `mock`（模拟模式），可用于本地完整联调；也可用 `FWEB_BACKEND` 指定。
+- CLI 子命令不依赖服务进程：`firewalld-web --home <目录> export-rules [--output 文件] [--direction all|inbound|outbound]`、`import-rules <文件> [--dry-run]`（mock 后端即可端到端验证；`--dry-run` 有校验错误或正式导入有失败时退出码为 1）。CLI 模式会把日志改为仅写文件，保证 stdout 是纯 JSON / 结果文本。
 - 本地浏览器自动化可用 `~/AppData/Local/Temp/pwtest` 下的 playwright-core + 本机 Chrome（如需重建：`npm install playwright-core`，`chromium.launch({ executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe' })`，context 设 `ignoreHTTPSErrors: true`）。
 
 ## 架构要点
@@ -39,6 +40,7 @@
 - **认证**：Argon2id 密码哈希；随机会话 token 存内存；Cookie `fweb_session` 为 `HttpOnly; Secure; SameSite=Strict; Path=/`；写操作要求 `X-Requested-With: XMLHttpRequest`（CSRF）；同 IP+用户名 5 次失败锁定 5 分钟。首次初始化生成 `config/initial_admin_password`，修改密码后自动删除。
 - **安全响应头**：CSP `script-src 'self'`（禁止内联脚本与内联事件处理器，事件一律 `addEventListener` 绑定）、`X-Frame-Options: DENY` 等，见 `src/api/mod.rs`。
 - **审计**：`data/audit/audit.jsonl` 追加写 + 内存索引；`detail` 为 `{label, value}` 数组。新增操作类型时，同步更新 `src/audit.rs` 的 `ACTION_LABELS` 与 `web/js/ui.js` 的 `LABELS.audit`。
+- **规则导入导出**（`src/transfer.rs`）：导出文档为 `{format:"firewalld-web-rules", version:1, exported_at, exported_by, rules:[...]}`，只含可移植字段（不含 ID / 创建人）。`plan_import` 是 dry-run 与实际导入共用的纯函数：先跳过 `expires_at <= now` 的过期规则，再校验，再按「方向/动作/协议/源/目的/端口/网卡/备注」语义去重（与已有规则及批内规则比较，忽略到期时间与 enabled）。实际导入在 `service.rs::import_rules` 中持有 `fw_lock`，逐条应用后端、一次性落盘（失败回滚），最后写一条汇总审计（结果 `success` / `partial` / `failure`）。修改导入语义时同步更新 README 的「规则批量导入导出」章节与单元测试。
 - **临时规则**：`expires_at` 为 Unix 秒；后台 `sweep_loop` 每 `sweep_interval_secs` 秒清理到期规则（移除后端 → 删除 → 以 `system` 身份记 `expire_rule` 审计），同时清理过期会话并按 `audit_retention_days` 修剪审计。
 
 ## 前端 / 反向代理注意事项（重要）
@@ -48,6 +50,7 @@
 - 子路径部署要求浏览器以带结尾斜杠的地址访问（Nginx 需配置 `location = /firewall { return 301 /firewall/; }` 并用末尾带 `/` 的 `proxy_pass https://127.0.0.1:8443/;` 剥离前缀）。
 - **客户端 IP**：后端一律通过 `ConnectInfo<SocketAddr>` 获取（`ClientIp` 提取器 / `AuthUser.ip`）。`src/api/mod.rs` 的 `resolve_client_ip` 中间件仅在连接对端属于 `config.trusted_proxies`（默认 `127.0.0.1`、`::1`，支持 CIDR）时才采信 `X-Forwarded-For`（从右向左跳过受信任代理取第一个非受信任地址）或 `X-Real-IP`。业务代码不要直接读取 XFF 头。
 - 修改认证/Cookie/代理相关逻辑后，需同时用根路径与子路径代理两种方式验证登录、规则创建与审计记录的客户端 IP。
+- 规则页的「导出」通过 `FW.api.resolve('api/rules/export')`（同样基于应用根地址）发起下载并在前端生成 Blob 文件名，「导入」走 `api.post('/api/rules/import', { filename, content })`。改动导入导出前端后，需在根路径与子路径代理下各验证一次下载 / 预览 / 结果弹窗，且 `FW.api` 之外不要直接 `fetch('api/...')` 相对路径以外的地址。
 
 ## 打包与发布
 
