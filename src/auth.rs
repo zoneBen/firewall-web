@@ -7,7 +7,7 @@ use axum::http::request::Parts;
 use axum::http::HeaderMap;
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use crate::error::{AppError, AppResult};
@@ -219,6 +219,49 @@ fn client_ip(parts: &Parts) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// 判断地址是否属于受信任的反向代理列表（支持单个 IP 或 CIDR）
+pub fn is_trusted_proxy(ip: IpAddr, trusted: &[String]) -> bool {
+    // IPv4-mapped IPv6（::ffff:127.0.0.1）归一化为 IPv4 再比较
+    let ip = match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        other => other,
+    };
+    trusted.iter().any(|entry| {
+        let entry = entry.trim();
+        if let Ok(single) = entry.parse::<IpAddr>() {
+            single == ip
+        } else if let Ok(net) = entry.parse::<ipnet::IpNet>() {
+            net.contains(&ip)
+        } else {
+            false
+        }
+    })
+}
+
+/// 从反向代理头中解析真实客户端 IP：
+/// - `X-Forwarded-For` 从右向左跳过受信任代理，取第一个非受信任地址（避免信任客户端可伪造的最左侧条目）；
+/// - 否则回退到 `X-Real-IP`；
+/// - 都无效时返回 None，调用方沿用连接对端地址。
+pub fn forwarded_client_ip(
+    x_forwarded_for: Option<&str>,
+    x_real_ip: Option<&str>,
+    trusted: &[String],
+) -> Option<IpAddr> {
+    if let Some(xff) = x_forwarded_for {
+        for part in xff.rsplit(',') {
+            if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                if !is_trusted_proxy(ip, trusted) {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    x_real_ip.and_then(|v| v.trim().parse::<IpAddr>().ok())
+}
+
 /// 提取客户端 IP 的提取器
 pub struct ClientIp(pub String);
 
@@ -350,6 +393,52 @@ mod tests {
         assert!(limiter.check("1.2.3.4", "other").is_ok());
         limiter.reset("1.2.3.4", "admin");
         assert!(limiter.check("1.2.3.4", "admin").is_ok());
+    }
+
+    #[test]
+    fn resolves_real_client_ip_behind_trusted_proxy() {
+        let trusted: Vec<String> = ["127.0.0.1", "::1", "10.0.0.0/8"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(is_trusted_proxy("127.0.0.1".parse().unwrap(), &trusted));
+        assert!(is_trusted_proxy(
+            "::ffff:127.0.0.1".parse().unwrap(),
+            &trusted
+        ));
+        assert!(is_trusted_proxy("10.1.2.3".parse().unwrap(), &trusted));
+        assert!(!is_trusted_proxy("192.168.1.10".parse().unwrap(), &trusted));
+        assert!(!is_trusted_proxy("1.1.1.1".parse().unwrap(), &trusted));
+        // 配置项非法时忽略，不影响其他条目
+        assert!(!is_trusted_proxy(
+            "8.8.8.8".parse().unwrap(),
+            &["not-an-ip".to_string()]
+        ));
+
+        // 客户端伪造的最左侧条目被忽略，取最右侧非受信任地址
+        let ip = forwarded_client_ip(Some("1.1.1.1, 203.0.113.9"), None, &trusted).unwrap();
+        assert_eq!(ip.to_string(), "203.0.113.9");
+        // 多级代理：跳过受信任代理
+        let ip = forwarded_client_ip(Some("198.51.100.7, 10.0.0.5"), None, &trusted).unwrap();
+        assert_eq!(ip.to_string(), "198.51.100.7");
+        // 全部为受信任地址时回退到 X-Real-IP
+        let ip = forwarded_client_ip(Some("127.0.0.1"), Some("198.51.100.20"), &trusted).unwrap();
+        assert_eq!(ip.to_string(), "198.51.100.20");
+        // 无效头部
+        assert!(forwarded_client_ip(Some("garbage"), None, &trusted).is_none());
+        assert_eq!(
+            forwarded_client_ip(None, Some("203.0.113.5"), &trusted)
+                .unwrap()
+                .to_string(),
+            "203.0.113.5"
+        );
+        // IPv6 客户端
+        assert_eq!(
+            forwarded_client_ip(Some("2001:db8::1"), None, &trusted)
+                .unwrap()
+                .to_string(),
+            "2001:db8::1"
+        );
     }
 
     #[test]

@@ -4,7 +4,7 @@ pub mod rules_api;
 pub mod system_api;
 pub mod users_api;
 
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::header::{HeaderValue, CACHE_CONTROL, CONTENT_SECURITY_POLICY};
 use axum::http::Method;
 use axum::middleware::{self, Next};
@@ -13,6 +13,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::error::AppError;
@@ -69,8 +70,40 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .nest("/api", api)
         .fallback(crate::web::static_handler)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            resolve_client_ip,
+        ))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
+}
+
+/// 反向代理适配：当连接对端属于受信任代理时，用 X-Forwarded-For / X-Real-IP 解析出的
+/// 真实客户端 IP 覆盖 ConnectInfo，使审计日志、登录限流与客户端 IP 提取器拿到真实来源地址。
+async fn resolve_client_ip(
+    State(state): State<Arc<AppState>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    if let Some(peer) = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0)
+    {
+        let trusted = &state.config.trusted_proxies;
+        if crate::auth::is_trusted_proxy(peer.ip(), trusted) {
+            let xff = req
+                .headers()
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok());
+            let real_ip = req.headers().get("x-real-ip").and_then(|v| v.to_str().ok());
+            if let Some(ip) = crate::auth::forwarded_client_ip(xff, real_ip, trusted) {
+                req.extensions_mut()
+                    .insert(ConnectInfo(SocketAddr::new(ip, peer.port())));
+            }
+        }
+    }
+    next.run(req).await
 }
 
 /// API 守卫：写操作必须携带 X-Requested-With 头（CSRF 防护），响应禁止缓存

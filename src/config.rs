@@ -128,6 +128,9 @@ pub struct AppConfig {
     pub audit_retention_days: i64,
     /// 防火墙后端：auto | ufw | firewalld | iptables | mock
     pub backend: String,
+    /// 受信任的反向代理地址（IP 或 CIDR）。来自这些地址的 X-Forwarded-For / X-Real-IP
+    /// 会被用于解析真实客户端 IP 并写入审计日志
+    pub trusted_proxies: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -139,6 +142,7 @@ impl Default for AppConfig {
             sweep_interval_secs: 30,
             audit_retention_days: 365,
             backend: "auto".to_string(),
+            trusted_proxies: vec!["127.0.0.1".to_string(), "::1".to_string()],
         }
     }
 }
@@ -210,6 +214,17 @@ mod tests {
         assert!(p.tls_dir().is_dir());
         assert!(p.logs_dir().is_dir());
         assert!(p.data_dir().join("audit").is_dir());
+    }
+
+    #[test]
+    fn partial_config_fills_missing_fields_with_defaults() {
+        let cfg: AppConfig = serde_json::from_str(r#"{"https_port": 9443}"#).unwrap();
+        assert_eq!(cfg.https_port, 9443);
+        assert_eq!(cfg.listen, "0.0.0.0");
+        assert_eq!(
+            cfg.trusted_proxies,
+            vec!["127.0.0.1".to_string(), "::1".to_string()]
+        );
     }
 
     #[test]

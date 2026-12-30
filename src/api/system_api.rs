@@ -113,6 +113,7 @@ pub async fn get_settings(
             "session_ttl_hours": state.config.session_ttl_hours,
             "sweep_interval_secs": state.config.sweep_interval_secs,
             "audit_retention_days": state.config.audit_retention_days,
+            "trusted_proxies": state.config.trusted_proxies,
             "started_at": state.started_at,
             "server_time": util::now(),
         }
