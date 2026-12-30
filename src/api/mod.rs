@@ -37,6 +37,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/auth/me", get(auth_api::me))
         .route("/auth/change-password", post(auth_api::change_password))
         .route("/status", get(system_api::status))
+        .route("/interfaces", get(system_api::interfaces))
         .route("/dashboard", get(system_api::dashboard))
         .route(
             "/settings",

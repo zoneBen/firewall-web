@@ -25,6 +25,14 @@ async fn backend_info(state: &AppState) -> Value {
     })
 }
 
+/// 主机网卡接口列表（规则表单的「网卡接口」下拉选项，登录后可访问）
+pub async fn interfaces(_user: AuthUser) -> AppResult<Json<Value>> {
+    let items = tokio::task::spawn_blocking(crate::netif::list_interfaces)
+        .await
+        .unwrap_or_default();
+    Ok(ok(json!({ "items": items })))
+}
+
 /// 公开元信息（登录页使用，不含敏感内容）
 pub async fn meta() -> Json<Value> {
     ok(json!({

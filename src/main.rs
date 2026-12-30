@@ -6,6 +6,7 @@ mod error;
 mod firewall;
 mod logging;
 mod models;
+mod netif;
 mod rules;
 mod service;
 mod state;
