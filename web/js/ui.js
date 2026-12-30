@@ -39,6 +39,8 @@
     server: '<rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><path d="M6 6.5h.01M6 17.5h.01"/>',
     layers: '<path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>',
     note: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/>',
+    download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/>',
+    upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5"/><path d="M12 3v12"/>',
     power: '<path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><path d="M12 2v10"/>',
     user: '<circle cx="12" cy="8" r="4"/><path d="M4 21v-1a8 8 0 0 1 16 0v1"/>',
     shieldOff: '<path d="M19.69 14a6.9 6.9 0 0 0 .31-2V5l-8-3-3.16 1.18"/><path d="M4.73 4.73L4 5v7c0 6 8 10 8 10a20.29 20.29 0 0 0 5.62-4.38"/><path d="M1 1l22 22"/>',
@@ -60,13 +62,14 @@
     policy: { allow: '允许', deny: '拒绝' },
     audit: {
       create_rule: '创建规则', update_rule: '修改规则', delete_rule: '删除规则', toggle_rule: '启停规则',
-      expire_rule: '规则到期', login: '登录', logout: '退出登录', login_failed: '登录失败',
+      expire_rule: '规则到期', import_rules: '导入规则', export_rules: '导出规则',
+      login: '登录', logout: '退出登录', login_failed: '登录失败',
       change_password: '修改密码', create_user: '创建用户', update_user: '修改用户',
       delete_user: '删除用户', update_settings: '修改设置', firewall_enable: '启用防火墙',
       firewall_disable: '停用防火墙',
     },
     auditOrder: [
-      'create_rule', 'update_rule', 'delete_rule', 'toggle_rule', 'expire_rule',
+      'create_rule', 'update_rule', 'delete_rule', 'toggle_rule', 'expire_rule', 'import_rules', 'export_rules',
       'login', 'logout', 'login_failed', 'change_password',
       'create_user', 'update_user', 'delete_user', 'update_settings', 'firewall_enable', 'firewall_disable',
     ],
@@ -127,9 +130,9 @@
     return `<span class="badge ${cls}">${ui.esc(LABELS.role[role] || role)}</span>`;
   };
   ui.badgeResult = function (result) {
-    return result === 'success'
-      ? '<span class="badge badge-green">成功</span>'
-      : '<span class="badge badge-red">失败</span>';
+    if (result === 'success') return '<span class="badge badge-green">成功</span>';
+    if (result === 'partial') return '<span class="badge badge-amber">部分成功</span>';
+    return '<span class="badge badge-red">失败</span>';
   };
   ui.badgePolicy = function (policy) {
     if (policy === 'allow') return '<span class="badge badge-green">允许</span>';

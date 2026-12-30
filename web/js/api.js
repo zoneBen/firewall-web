@@ -63,6 +63,8 @@
   FW.api = {
     ApiError,
     baseUrl: () => BASE,
+    // 将 'api/...' 解析为基于当前应用根地址的完整地址（供下载等非 JSON 信封请求使用）
+    resolve: (path) => BASE + String(path).replace(/^\/+/, ''),
     get: (url) => request('GET', url),
     post: (url, body) => request('POST', url, body === undefined ? {} : body),
     put: (url, body) => request('PUT', url, body === undefined ? {} : body),
