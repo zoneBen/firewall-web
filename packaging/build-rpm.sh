@@ -23,6 +23,9 @@ command -v rpmbuild >/dev/null 2>&1 || { echo "未找到 rpmbuild，请先安装
 mkdir -p "${OUT_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
+# RPM 的 Version 字段不允许 '-'（如 0.1.0-rc.1 / 0.0.0-dev.12），统一替换为 '.'
+RPM_VERSION="$(printf '%s' "${VERSION}" | tr '-' '.')"
+
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 TOP="${WORK}/rpmbuild"
@@ -35,7 +38,7 @@ install -m 0644 "${SPEC}" "${TOP}/SPECS/${APP}.spec"
 rpmbuild -bb \
   --target "${RPM_ARCH}" \
   --define "_topdir ${TOP}" \
-  --define "version ${VERSION}" \
+  --define "version ${RPM_VERSION}" \
   "${TOP}/SPECS/${APP}.spec" >/dev/null
 
 BUILT="$(find "${TOP}/RPMS" -type f -name '*.rpm' | head -n 1)"

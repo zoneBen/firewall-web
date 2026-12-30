@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '版本号（可选，例如 0.2.0；留空则使用 0.0.0-dev.<运行编号>）'
+        description: '版本号（可选，例如 0.2.0；留空则使用 0.0.0-dev.<运行编号>；其中的 - 会转换为 .）'
         required: false
         default: ''
       prerelease:
@@ -28,7 +28,7 @@ jobs:
     name: Test
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Cargo test
         run: cargo test --locked
@@ -56,7 +56,7 @@ jobs:
             rpm_arch: ''
             tar_arch: armv7
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve version
         id: version
@@ -71,6 +71,8 @@ jobs:
           else
             VERSION="0.0.0-dev.${{ github.run_number }}"
           fi
+          # Debian/RPM 版本号统一规范：'-' 改为 '.'（RPM Version 字段不允许 '-'）
+          VERSION="${VERSION//-/.}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
           echo "Resolved version: ${VERSION}"
 
@@ -79,7 +81,7 @@ jobs:
 
       - name: Set up QEMU (cross-arch compilation)
         if: matrix.target != 'x86_64-unknown-linux-musl'
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Install cross
         uses: taiki-e/install-action@v2
@@ -112,7 +114,7 @@ jobs:
           ls -lh dist
 
       - name: Upload workflow artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: firewalld-web-${{ matrix.tar_arch }}
           path: dist/*
@@ -125,7 +127,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Download all packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -134,7 +136,7 @@ jobs:
         run: ls -lh dist
 
       - name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/*
           generate_release_notes: true
