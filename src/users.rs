@@ -24,21 +24,27 @@ pub struct UserStore {
 }
 
 impl UserStore {
-    /// 加载用户；若不存在任何用户则创建默认管理员账号。
-    /// 返回 (存储, 初始管理员明文密码 Option)
-    pub fn load_or_create(paths: &Paths, force_init: bool) -> AppResult<(Self, Option<String>)> {
+    /// 仅加载已有用户；文件不存在时返回空存储（不创建管理员）。
+    /// 供 CLI 等无需登录认证的场景使用。
+    pub fn load_existing(paths: &Paths) -> AppResult<Self> {
         let path = paths.users_file();
         let persisted: PersistedUsers = store::read_json(&path).unwrap_or(PersistedUsers {
             next_id: 0,
             users: Vec::new(),
         });
-        let mut store_ = UserStore {
+        let max_user_id = persisted.users.iter().map(|u| u.id).max().unwrap_or(0);
+        let next_id = persisted.next_id.max(max_user_id.saturating_add(1)).max(1);
+        Ok(UserStore {
             path,
             users: persisted.users,
-            next_id: persisted.next_id,
-        };
-        let max_user_id = store_.users.iter().map(|u| u.id).max().unwrap_or(0);
-        store_.next_id = store_.next_id.max(max_user_id.saturating_add(1)).max(1);
+            next_id,
+        })
+    }
+
+    /// 加载用户；若不存在任何用户则创建默认管理员账号。
+    /// 返回 (存储, 初始管理员明文密码 Option)
+    pub fn load_or_create(paths: &Paths, force_init: bool) -> AppResult<(Self, Option<String>)> {
+        let mut store_ = Self::load_existing(paths)?;
 
         if store_.users.is_empty() {
             let (password, from_env) = match std::env::var("FWEB_ADMIN_PASSWORD") {
@@ -240,6 +246,17 @@ mod tests {
         let (reloaded, initial2) = UserStore::load_or_create(&paths, false).unwrap();
         assert!(initial2.is_none());
         assert_eq!(reloaded.list().len(), 2);
+    }
+
+    #[test]
+    fn load_existing_does_not_create_admin() {
+        let (_dir, paths) = temp_paths();
+        let store_ = UserStore::load_existing(&paths).unwrap();
+        assert!(store_.list().is_empty());
+        assert!(!paths.users_file().exists());
+        // 不存在文件时不会像 load_or_create 那样创建管理员
+        let (created, _) = UserStore::load_or_create(&paths, false).unwrap();
+        assert_eq!(created.list().len(), 1);
     }
 
     #[test]

@@ -4,6 +4,7 @@ use crate::logging;
 use crate::models::{Direction, Rule, RuleInput, Settings};
 use crate::rules::validate_rule_input;
 use crate::state::{save_settings, AppState};
+use crate::transfer::{self, ExportDocument, ImportIssue, ImportOutcome, ImportPlan};
 use crate::util;
 
 /// 规则的简短中文摘要，用于审计 summary
@@ -573,6 +574,189 @@ impl AppState {
         );
         Ok(())
     }
+
+    /// 导出规则文档（`direction = None` 表示全部规则），并记录导出审计
+    pub async fn export_rules_document(
+        &self,
+        direction: Option<Direction>,
+        actor: &str,
+        ip: &str,
+        channel: &str,
+    ) -> ExportDocument {
+        let now = util::now();
+        let rules: Vec<Rule> = {
+            let store = self.rules.lock().await;
+            store
+                .list()
+                .into_iter()
+                .filter(|r| direction.is_none_or(|d| r.direction == d))
+                .collect()
+        };
+        let doc = transfer::build_export_document(&rules, actor, now);
+        let inbound = doc
+            .rules
+            .iter()
+            .filter(|r| r.direction == Direction::Inbound)
+            .count();
+        let outbound = doc.rules.len() - inbound;
+        let temporary = doc.rules.iter().filter(|r| r.expires_at.is_some()).count();
+        let scope = match direction {
+            None => "全部规则",
+            Some(Direction::Inbound) => "入站规则",
+            Some(Direction::Outbound) => "出站规则",
+        };
+        self.audit.record(
+            actor,
+            ip,
+            "export_rules",
+            "success",
+            format!(
+                "导出{} {} 条（入站 {} 条，出站 {} 条）",
+                scope,
+                doc.rules.len(),
+                inbound,
+                outbound
+            ),
+            vec![
+                AuditField::new("导出范围", scope),
+                AuditField::new("导出条数", doc.rules.len().to_string()),
+                AuditField::new("入站条数", inbound.to_string()),
+                AuditField::new("出站条数", outbound.to_string()),
+                AuditField::new("临时规则", temporary.to_string()),
+                AuditField::new("操作方式", channel_label(channel)),
+            ],
+        );
+        doc
+    }
+
+    /// 批量导入规则：
+    /// 校验 → 跳过已过期与重复规则 → 逐条应用到防火墙后端 → 持久化 → 写一条汇总审计。
+    /// 单条规则失败不影响其他规则，失败原因在返回结果的 errors 中给出。
+    pub async fn import_rules(
+        &self,
+        inputs: Vec<RuleInput>,
+        source: &str,
+        actor: &str,
+        ip: &str,
+        channel: &str,
+    ) -> AppResult<ImportOutcome> {
+        let _guard = self.fw_lock.lock().await;
+        // 先清理已到期的临时规则，避免干扰去重与统计
+        let _ = self.expire_due_locked().await;
+        let now = util::now();
+        let mut store = self.rules.lock().await;
+        let existing = store.list();
+        let plan = transfer::plan_import(&inputs, &existing, now);
+
+        let mut outcome = ImportOutcome {
+            total: plan.total,
+            skipped_duplicate: plan.skipped_duplicate,
+            skipped_expired: plan.skipped_expired,
+            errors: plan.errors,
+            ..Default::default()
+        };
+        let mut new_rules: Vec<Rule> = Vec::new();
+        for planned in plan.planned {
+            let id = store.allocate_id();
+            let f = planned.fields;
+            let rule = Rule {
+                id,
+                direction: f.direction,
+                action: f.action,
+                protocol: f.protocol,
+                source: f.source,
+                destination: f.destination,
+                port_start: f.port_start,
+                port_end: f.port_end,
+                interface: f.interface,
+                comment: f.comment,
+                expires_at: f.expires_at,
+                enabled: planned.enabled,
+                created_at: now,
+                created_by: actor.to_string(),
+                updated_at: now,
+                updated_by: actor.to_string(),
+            };
+            if rule.enabled {
+                if let Err(e) = self.firewall.apply_add(&rule).await {
+                    outcome.errors.push(ImportIssue {
+                        index: planned.index,
+                        message: format!("应用到防火墙后端失败: {}", e),
+                    });
+                    continue;
+                }
+            }
+            store.insert(rule.clone());
+            new_rules.push(rule);
+        }
+
+        outcome.errors.sort_by_key(|e| e.index);
+        outcome.imported = new_rules.len();
+        outcome.failed = outcome.errors.len();
+        outcome.created_ids = new_rules.iter().map(|r| r.id).collect();
+
+        if !new_rules.is_empty() {
+            if let Err(e) = store.save() {
+                // 持久化失败：回滚本次新增，保持后端与规则库一致
+                for rule in &new_rules {
+                    if rule.enabled {
+                        let _ = self.firewall.apply_remove(rule).await;
+                    }
+                    store.remove(rule.id);
+                }
+                return Err(e);
+            }
+        }
+        drop(store);
+
+        let mut detail = vec![
+            AuditField::new("来源", source.to_string()),
+            AuditField::new("操作方式", channel_label(channel)),
+            AuditField::new("共解析", outcome.total.to_string()),
+            AuditField::new("新增", outcome.imported.to_string()),
+            AuditField::new("跳过（重复）", outcome.skipped_duplicate.to_string()),
+            AuditField::new("跳过（已过期）", outcome.skipped_expired.to_string()),
+            AuditField::new("失败", outcome.failed.to_string()),
+            AuditField::new("后端引擎", self.firewall.display_name()),
+        ];
+        if !outcome.created_ids.is_empty() {
+            detail.push(AuditField::new(
+                "新增规则ID",
+                transfer::format_id_list(&outcome.created_ids),
+            ));
+        }
+        if !outcome.errors.is_empty() {
+            detail.push(AuditField::new(
+                "错误",
+                transfer::format_issues(&outcome.errors),
+            ));
+        }
+        self.audit.record(
+            actor,
+            ip,
+            "import_rules",
+            outcome.audit_result(),
+            outcome.summary(),
+            detail,
+        );
+        Ok(outcome)
+    }
+
+    /// 仅计算导入计划（dry-run：不校验后端、不修改规则库、不写审计）
+    pub async fn dry_run_import(&self, inputs: &[RuleInput]) -> ImportPlan {
+        let now = util::now();
+        let store = self.rules.lock().await;
+        let existing = store.list();
+        transfer::plan_import(inputs, &existing, now)
+    }
+}
+
+fn channel_label(channel: &str) -> &'static str {
+    if channel == "cli" {
+        "命令行"
+    } else {
+        "网页"
+    }
 }
 
 #[cfg(test)]
@@ -780,5 +964,194 @@ mod tests {
         );
         assert_eq!(expiry_text(None), "永久");
         let _ = Role::Admin;
+    }
+
+    fn import_input(
+        direction: Direction,
+        protocol: Protocol,
+        port: Option<u16>,
+        source: &str,
+        comment: &str,
+        expires_at: Option<i64>,
+    ) -> RuleInput {
+        RuleInput {
+            direction,
+            action: Action::Allow,
+            protocol,
+            source: Some(source.into()),
+            destination: Some("any".into()),
+            port_start: port,
+            port_end: port,
+            interface: None,
+            comment: Some(comment.into()),
+            expires_at,
+            enabled: Some(true),
+        }
+    }
+
+    #[tokio::test]
+    async fn import_export_round_trip_with_dedupe_and_expiry() {
+        let (_dir, state) = test_state();
+        let now = util::now();
+
+        // 1) 导入：2 条有效 + 1 条（批内重复） + 1 条已过期 + 1 条无效
+        let inputs = vec![
+            import_input(
+                Direction::Inbound,
+                Protocol::Tcp,
+                Some(22),
+                "192.168.1.0/24",
+                "ssh",
+                None,
+            ),
+            import_input(
+                Direction::Outbound,
+                Protocol::Udp,
+                Some(53),
+                "any",
+                "dns",
+                Some(now + 3600),
+            ),
+            import_input(
+                Direction::Inbound,
+                Protocol::Tcp,
+                Some(22),
+                "192.168.1.0/24",
+                "ssh",
+                None,
+            ),
+            import_input(
+                Direction::Inbound,
+                Protocol::Tcp,
+                Some(80),
+                "any",
+                "expired",
+                Some(now - 10),
+            ),
+            RuleInput {
+                port_start: Some(100),
+                port_end: Some(50),
+                ..import_input(
+                    Direction::Inbound,
+                    Protocol::Tcp,
+                    Some(100),
+                    "any",
+                    "bad range",
+                    None,
+                )
+            },
+        ];
+        let out = state
+            .import_rules(inputs.clone(), "rules.json", "admin", "127.0.0.1", "web")
+            .await
+            .unwrap();
+        assert_eq!(out.total, 5);
+        assert_eq!(out.imported, 2);
+        assert_eq!(out.skipped_duplicate, 1);
+        assert_eq!(out.skipped_expired, 1);
+        assert_eq!(out.failed, 1);
+        assert_eq!(out.errors[0].index, 5);
+        assert_eq!(out.audit_result(), "partial");
+        assert_eq!(out.created_ids, vec![1, 2]);
+        assert_eq!(state.rule_counts().await.total, 2);
+        assert_eq!(state.rule_counts().await.temporary, 1);
+
+        // 2) 再次导入同一批：有效规则成为重复项，过期仍被跳过，无效仍失败
+        let again = state
+            .import_rules(inputs, "rules.json", "admin", "127.0.0.1", "web")
+            .await
+            .unwrap();
+        assert_eq!(again.imported, 0);
+        assert_eq!(again.skipped_duplicate, 3);
+        assert_eq!(again.skipped_expired, 1);
+        assert_eq!(again.failed, 1);
+        assert_eq!(again.audit_result(), "failure");
+        assert_eq!(state.rule_counts().await.total, 2);
+
+        // 3) 导出全部 → 解析 → 在一台全新实例上导入，应得到相同的两条规则
+        let doc = state
+            .export_rules_document(None, "admin", "127.0.0.1", "web")
+            .await;
+        assert_eq!(doc.format, transfer::EXPORT_FORMAT);
+        assert_eq!(doc.rules.len(), 2);
+        let json = transfer::export_to_json(&doc).unwrap();
+        let parsed = transfer::parse_import_json(&json).unwrap();
+
+        let (_dir2, state2) = test_state();
+        let imported = state2
+            .import_rules(parsed, "export.json", "admin", "127.0.0.1", "web")
+            .await
+            .unwrap();
+        assert_eq!(imported.imported, 2);
+        assert_eq!(imported.failed, 0);
+        assert_eq!(imported.audit_result(), "success");
+        let rules2 = state2.rules.lock().await.list();
+        assert_eq!(rules2[0].source, "192.168.1.0/24");
+        assert_eq!(rules2[1].direction, Direction::Outbound);
+        assert!(rules2[1].expires_at.is_some());
+
+        // 4) 导出可按方向筛选，并记录审计
+        let only_in = state
+            .export_rules_document(Some(Direction::Inbound), "ops", "10.0.0.8", "cli")
+            .await;
+        assert_eq!(only_in.rules.len(), 1);
+        assert_eq!(only_in.rules[0].direction, Direction::Inbound);
+        assert_eq!(only_in.exported_by, "ops");
+
+        let (exports, _) = state.audit.query(&crate::audit::AuditQuery {
+            action: Some("export_rules".into()),
+            page: 1,
+            page_size: 10,
+            ..Default::default()
+        });
+        assert_eq!(exports.len(), 2);
+        assert!(exports.iter().all(|e| e.result == "success"));
+        let (imports, _) = state.audit.query(&crate::audit::AuditQuery {
+            action: Some("import_rules".into()),
+            page: 1,
+            page_size: 10,
+            ..Default::default()
+        });
+        assert_eq!(imports.len(), 2);
+        assert!(imports.iter().any(|e| e.result == "partial"));
+    }
+
+    #[tokio::test]
+    async fn dry_run_import_has_no_side_effects() {
+        let (_dir, state) = test_state();
+        let inputs = vec![
+            import_input(
+                Direction::Inbound,
+                Protocol::Tcp,
+                Some(22),
+                "any",
+                "ssh",
+                None,
+            ),
+            import_input(
+                Direction::Inbound,
+                Protocol::Tcp,
+                Some(80),
+                "any",
+                "web",
+                None,
+            ),
+        ];
+        let plan = state.dry_run_import(&inputs).await;
+        assert_eq!(plan.total, 2);
+        assert_eq!(plan.planned.len(), 2);
+        assert!(plan.errors.is_empty());
+        // 规则库与审计均未变化
+        assert_eq!(state.rule_counts().await.total, 0);
+        assert_eq!(state.audit.count_all(), 0);
+
+        // 真正导入后，dry-run 这 2 条均应识别为重复
+        state
+            .import_rules(inputs.clone(), "rules.json", "admin", "127.0.0.1", "web")
+            .await
+            .unwrap();
+        let plan2 = state.dry_run_import(&inputs).await;
+        assert!(plan2.planned.is_empty());
+        assert_eq!(plan2.skipped_duplicate, 2);
     }
 }

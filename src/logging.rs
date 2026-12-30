@@ -1,9 +1,16 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 static LOG_FILE: OnceLock<Mutex<File>> = OnceLock::new();
+static QUIET_STDOUT: AtomicBool = AtomicBool::new(false);
+
+/// CLI 子命令模式：日志只写入文件，不输出到标准输出（避免污染导出的 JSON 等机器可读输出）
+pub fn set_quiet_stdout(quiet: bool) {
+    QUIET_STDOUT.store(quiet, Ordering::Relaxed);
+}
 
 /// 初始化文件日志（同时输出到标准输出，便于 systemd journal 采集）
 pub fn init(path: &Path) {
@@ -27,7 +34,9 @@ fn write(level: &str, msg: &str) {
         level,
         msg
     );
-    println!("{}", line);
+    if !QUIET_STDOUT.load(Ordering::Relaxed) {
+        println!("{}", line);
+    }
     if let Some(file) = LOG_FILE.get() {
         if let Ok(mut f) = file.lock() {
             let _ = writeln!(f, "{}", line);

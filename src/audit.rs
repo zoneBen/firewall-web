@@ -280,6 +280,8 @@ pub const ACTION_LABELS: &[(&str, &str)] = &[
     ("delete_rule", "删除规则"),
     ("toggle_rule", "启停规则"),
     ("expire_rule", "规则到期"),
+    ("import_rules", "导入规则"),
+    ("export_rules", "导出规则"),
     ("login", "登录"),
     ("logout", "退出登录"),
     ("login_failed", "登录失败"),

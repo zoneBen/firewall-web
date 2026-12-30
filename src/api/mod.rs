@@ -47,6 +47,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/rules",
             get(rules_api::list_rules).post(rules_api::create_rule),
         )
+        .route("/rules/export", get(rules_api::export_rules))
+        .route("/rules/import", post(rules_api::import_rules))
         .route(
             "/rules/{id}",
             get(rules_api::get_rule)
@@ -63,7 +65,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/users/{id}",
             put(users_api::update_user).delete(users_api::delete_user),
         )
-        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(middleware::from_fn(api_guard))
         .with_state(state.clone());
 

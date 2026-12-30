@@ -1,14 +1,18 @@
 use axum::extract::{Path, Query, State};
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
 use super::{ok, ToggleReq};
+use crate::audit::AuditField;
 use crate::auth::AuthUser;
 use crate::error::{AppError, AppResult};
 use crate::models::{Action, Direction, Protocol, RuleInput, RuleStatus, RuleView};
 use crate::state::AppState;
+use crate::transfer;
 use crate::util;
 
 #[derive(Debug, Deserialize, Default)]
@@ -145,4 +149,112 @@ pub async fn toggle_rule(
         .toggle_rule(id, req.enabled, &user.username, &user.ip)
         .await?;
     Ok(ok(json!({ "rule": RuleView::new(rule, util::now()) })))
+}
+
+// ---------------------------------------------------------------------------
+// 规则批量导出 / 导入
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ExportQuery {
+    pub direction: Option<String>,
+}
+
+/// 导出规则（JSON 文件下载）。`direction` 缺省或 all 时导出全部入站与出站规则
+pub async fn export_rules(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Query(q): Query<ExportQuery>,
+) -> AppResult<Response> {
+    let direction = match q
+        .direction
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("") | Some("all") => None,
+        Some("inbound") | Some("in") => Some(Direction::Inbound),
+        Some("outbound") | Some("out") => Some(Direction::Outbound),
+        Some(other) => {
+            return Err(AppError::BadRequest(format!(
+                "未知的方向筛选: {}（可选 all / inbound / outbound）",
+                other
+            )));
+        }
+    };
+    let doc = state
+        .export_rules_document(direction, &user.username, &user.ip, "web")
+        .await;
+    let body = transfer::export_to_json(&doc)?;
+    let filename = format!(
+        "firewalld-web-rules-{}.json",
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    );
+    let headers = [
+        (
+            header::CONTENT_TYPE,
+            "application/json; charset=utf-8".to_string(),
+        ),
+        (
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{}\"", filename),
+        ),
+        (header::CACHE_CONTROL, "no-store".to_string()),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+    ];
+    Ok((headers, body).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImportReq {
+    /// 规则文件内容（JSON 文本）
+    pub content: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+}
+
+fn sanitize_source(raw: Option<&str>) -> String {
+    let cleaned: String = raw
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "网页上传".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 批量导入规则：解析文件 → 校验/去重/跳过过期 → 应用后端 → 返回导入结果
+pub async fn import_rules(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Json(req): Json<ImportReq>,
+) -> AppResult<Json<Value>> {
+    let source = sanitize_source(req.filename.as_deref());
+    let inputs = match transfer::parse_import_json(&req.content) {
+        Ok(v) => v,
+        Err(e) => {
+            state.audit.record(
+                &user.username,
+                &user.ip,
+                "import_rules",
+                "failure",
+                format!("导入规则失败：{}", e),
+                vec![
+                    AuditField::new("来源", source),
+                    AuditField::new("操作方式", "网页"),
+                    AuditField::new("错误", e.to_string()),
+                ],
+            );
+            return Err(e);
+        }
+    };
+    let outcome = state
+        .import_rules(inputs, &source, &user.username, &user.ip, "web")
+        .await?;
+    Ok(ok(json!(outcome)))
 }

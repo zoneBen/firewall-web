@@ -11,6 +11,7 @@ mod service;
 mod state;
 mod store;
 mod tls;
+mod transfer;
 mod users;
 mod util;
 mod web;
@@ -24,9 +25,10 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 
-use crate::audit::AuditLog;
+use crate::audit::{AuditField, AuditLog};
 use crate::config::{version, AppConfig, Paths};
 use crate::error::{AppError, AppResult};
+use crate::models::Direction;
 use crate::rules::RuleStore;
 use crate::state::AppState;
 use crate::users::UserStore;
@@ -39,6 +41,32 @@ struct CliArgs {
     init: bool,
     version: bool,
     help: bool,
+    command: Option<CliCommand>,
+}
+
+/// 规则批量导入 / 导出子命令（直接操作 --home 目录下的规则库与防火墙后端，无需登录）
+#[derive(Debug)]
+enum CliCommand {
+    ExportRules {
+        output: Option<PathBuf>,
+        direction: Option<Direction>,
+    },
+    ImportRules {
+        file: PathBuf,
+        dry_run: bool,
+    },
+}
+
+fn parse_direction_arg(value: &str) -> Result<Option<Direction>, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "all" | "" => Ok(None),
+        "inbound" | "in" => Ok(Some(Direction::Inbound)),
+        "outbound" | "out" => Ok(Some(Direction::Outbound)),
+        other => Err(format!(
+            "无效的方向: {}（可选 all / inbound / outbound）",
+            other
+        )),
+    }
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -61,8 +89,61 @@ fn parse_args() -> Result<CliArgs, String> {
             "--init" => args.init = true,
             "--version" | "-V" => args.version = true,
             "--help" | "-h" => args.help = true,
+            "export-rules" | "export" => {
+                if args.command.is_some() {
+                    return Err("一次只能执行一个子命令".into());
+                }
+                args.command = Some(CliCommand::ExportRules {
+                    output: None,
+                    direction: None,
+                });
+            }
+            "import-rules" | "import" => {
+                if args.command.is_some() {
+                    return Err("一次只能执行一个子命令".into());
+                }
+                let file = match it.next() {
+                    Some(v) if !v.starts_with("--") => PathBuf::from(v),
+                    _ => {
+                        return Err(
+                            "import-rules 需要指定规则文件，例如: firewalld-web import-rules rules.json"
+                                .into(),
+                        )
+                    }
+                };
+                args.command = Some(CliCommand::ImportRules {
+                    file,
+                    dry_run: false,
+                });
+            }
+            "--output" | "-o" => {
+                let v = it.next().ok_or("--output 需要指定文件路径")?;
+                match args.command.as_mut() {
+                    Some(CliCommand::ExportRules { output, .. }) => {
+                        *output = Some(PathBuf::from(v))
+                    }
+                    _ => return Err("--output 仅用于 export-rules 子命令".into()),
+                }
+            }
+            "--direction" | "-d" => {
+                let v = it
+                    .next()
+                    .ok_or("--direction 需要指定 all / inbound / outbound")?;
+                let direction = parse_direction_arg(&v)?;
+                match args.command.as_mut() {
+                    Some(CliCommand::ExportRules { direction: d, .. }) => *d = direction,
+                    _ => return Err("--direction 仅用于 export-rules 子命令".into()),
+                }
+            }
+            "--dry-run" => match args.command.as_mut() {
+                Some(CliCommand::ImportRules { dry_run, .. }) => *dry_run = true,
+                _ => return Err("--dry-run 仅用于 import-rules 子命令".into()),
+            },
             other => return Err(format!("未知参数: {}", other)),
         }
+    }
+    if args.init && args.command.is_some() {
+        return Err("--init 不能与 export-rules / import-rules 同时使用".into());
     }
     Ok(args)
 }
@@ -70,14 +151,25 @@ fn parse_args() -> Result<CliArgs, String> {
 fn print_help() {
     println!(
         "firewalld-web {} - 防火墙 Web 管理面板（ufw / firewalld / iptables·nftables）\n\n\
-用法: firewalld-web [选项]\n\n\
-选项:\n  \
+服务选项:\n  \
 --home <目录>    指定运行目录（默认 /opt/apps/firewalld-web，可用 FWEB_HOME 覆盖）\n  \
 --port <端口>    HTTPS 监听端口（默认 8443，覆盖配置文件）\n  \
 --bind <地址>    监听地址（默认 0.0.0.0）\n  \
 --init           仅初始化目录、配置、TLS 证书与管理员账号后退出\n  \
 --version, -V    显示版本号\n  \
---help, -h       显示此帮助\n",
+--help, -h       显示此帮助\n\n\
+规则批量导入 / 导出（CLI，直接操作 --home 目录，无需登录）:\n  \
+export-rules [--output <文件>] [--direction all|inbound|outbound]\n      \
+导出规则为 JSON 文档；未指定 --output 时输出到标准输出\n  \
+import-rules <文件> [--dry-run]\n      \
+批量导入规则：逐条校验、去重（已存在或批内重复自动跳过）、跳过已过期临时规则，\n      \
+校验通过的规则立即应用到防火墙后端；--dry-run 仅预演并输出统计，不修改任何数据\n\n\
+示例:\n  \
+firewalld-web export-rules --output rules.json\n  \
+firewalld-web export-rules --direction inbound > inbound.json\n  \
+firewalld-web import-rules rules.json --dry-run\n  \
+firewalld-web import-rules rules.json\n  \
+firewalld-web --home /opt/apps/firewalld-web export-rules --output /root/rules.json\n",
         version()
     );
 }
@@ -115,7 +207,11 @@ fn main() {
     }
 }
 
-async fn run(args: CliArgs) -> AppResult<()> {
+async fn run(mut args: CliArgs) -> AppResult<()> {
+    if args.command.is_some() {
+        // CLI 子命令：日志只写文件，标准输出留给 JSON 等结果
+        logging::set_quiet_stdout(true);
+    }
     let home = args.home.unwrap_or_else(Paths::default_home);
     let paths = Paths::new(home);
     paths.ensure_dirs()?;
@@ -132,6 +228,11 @@ async fn run(args: CliArgs) -> AppResult<()> {
     }
     if let Some(bind) = args.bind {
         config.listen = bind;
+    }
+
+    // CLI 子命令：规则导入 / 导出（无需 TLS 证书与登录账号）
+    if let Some(command) = args.command.take() {
+        return run_cli_command(command, &paths, &config).await;
     }
 
     // 安装 rustls 加密提供者（ring），后续 TLS 与证书生成均使用它
@@ -207,6 +308,128 @@ async fn run(args: CliArgs) -> AppResult<()> {
 
     serve_https(listener, acceptor, app).await;
     logging::info("服务已停止");
+    Ok(())
+}
+
+/// CLI 子命令入口：导出 / 导入规则。
+/// 审计记录的操作人固定为 `cli`，来源地址为 `local`。
+async fn run_cli_command(command: CliCommand, paths: &Paths, config: &AppConfig) -> AppResult<()> {
+    // CLI 场景无需登录认证，不创建默认管理员
+    let users = UserStore::load_existing(paths)?;
+    let rules = RuleStore::load(paths.rules_file());
+    let audit = AuditLog::load(paths.audit_file());
+    let firewall = firewall::detect(&config.backend);
+    let state = Arc::new(AppState::new(
+        paths.clone(),
+        config.clone(),
+        users,
+        rules,
+        audit,
+        firewall,
+    ));
+
+    match command {
+        CliCommand::ExportRules { output, direction } => {
+            let doc = state
+                .export_rules_document(direction, "cli", "local", "cli")
+                .await;
+            let json = transfer::export_to_json(&doc)?;
+            match output {
+                Some(path) => {
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent).map_err(|e| {
+                                AppError::Internal(format!(
+                                    "无法创建目录 {}: {}",
+                                    parent.display(),
+                                    e
+                                ))
+                            })?;
+                        }
+                    }
+                    std::fs::write(&path, json.as_bytes()).map_err(|e| {
+                        AppError::Internal(format!("写入 {} 失败: {}", path.display(), e))
+                    })?;
+                    let inbound = doc
+                        .rules
+                        .iter()
+                        .filter(|r| r.direction == Direction::Inbound)
+                        .count();
+                    println!(
+                        "已导出 {} 条规则（入站 {} 条，出站 {} 条）到 {}",
+                        doc.rules.len(),
+                        inbound,
+                        doc.rules.len() - inbound,
+                        path.display()
+                    );
+                }
+                None => print!("{}", json),
+            }
+        }
+        CliCommand::ImportRules { file, dry_run } => {
+            let raw = std::fs::read_to_string(&file).map_err(|e| {
+                AppError::BadRequest(format!("无法读取规则文件 {}: {}", file.display(), e))
+            })?;
+            let file_name = file
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("rules.json")
+                .to_string();
+            let inputs = match transfer::parse_import_json(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("导入失败: {}", e);
+                    state.audit.record(
+                        "cli",
+                        "local",
+                        "import_rules",
+                        "failure",
+                        format!("导入规则失败：{}", e),
+                        vec![
+                            AuditField::new("来源", file_name),
+                            AuditField::new("操作方式", "命令行"),
+                            AuditField::new("错误", e.to_string()),
+                        ],
+                    );
+                    std::process::exit(1);
+                }
+            };
+            if dry_run {
+                let plan = state.dry_run_import(&inputs).await;
+                println!(
+                    "[预演] 共解析 {} 条规则：将新增 {} 条，跳过重复 {} 条、已过期 {} 条，校验失败 {} 条",
+                    plan.total,
+                    plan.planned.len(),
+                    plan.skipped_duplicate,
+                    plan.skipped_expired,
+                    plan.errors.len()
+                );
+                for issue in &plan.errors {
+                    println!("  - 第 {} 条: {}", issue.index, issue.message);
+                }
+                if !plan.errors.is_empty() {
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            let outcome = state
+                .import_rules(inputs, &file_name, "cli", "local", "cli")
+                .await?;
+            println!("{}", outcome.summary());
+            for issue in &outcome.errors {
+                println!("  - 第 {} 条: {}", issue.index, issue.message);
+            }
+            if !outcome.created_ids.is_empty() {
+                println!(
+                    "新增规则 ID: {}",
+                    transfer::format_id_list(&outcome.created_ids)
+                );
+            }
+            if outcome.failed > 0 {
+                std::process::exit(1);
+            }
+        }
+    }
     Ok(())
 }
 
