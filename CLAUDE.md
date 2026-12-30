@@ -12,7 +12,7 @@
 3. **验证清单**（Rust 改动）：
    - `cargo +stable-x86_64-pc-windows-msvc fmt`（保持 rustfmt 格式）
    - `cargo +stable-x86_64-pc-windows-msvc clippy --all-targets`（应无警告）
-   - `cargo +stable-x86_64-pc-windows-msvc test`（当前 54 个测试应全部通过）
+   - `cargo +stable-x86_64-pc-windows-msvc test`（当前 56 个测试应全部通过）
    - 涉及发布行为时再跑 `cargo +stable-x86_64-pc-windows-msvc build --release`
 4. **验证清单**（前端 / 交互改动）：用 mock 后端启动本地服务后实际操作验证：
    ```bash
@@ -39,6 +39,7 @@
 - **目录规范**：运行时全部位于 `/opt/apps/firewalld-web/{bin,config,data,logs,run}`（`src/config.rs` 的 `Paths`）。改动目录结构需同步 `packaging/systemd/firewalld-web.service`、打包脚本与 README。
 - **认证**：Argon2id 密码哈希；随机会话 token 存内存；Cookie `fweb_session` 为 `HttpOnly; Secure; SameSite=Strict; Path=/`；写操作要求 `X-Requested-With: XMLHttpRequest`（CSRF）；同 IP+用户名 5 次失败锁定 5 分钟。首次初始化生成 `config/initial_admin_password`，修改密码后自动删除。
 - **安全响应头**：CSP `script-src 'self'`（禁止内联脚本与内联事件处理器，事件一律 `addEventListener` 绑定）、`X-Frame-Options: DENY` 等，见 `src/api/mod.rs`。
+- **网卡接口**（`src/netif.rs`）：通过 `if-addrs` 枚举主机网卡（排除回环接口，仅保留合法 Linux 接口名，去重排序），`GET /api/interfaces` 提供给规则表单下拉。Windows 开发机上本机网卡名通常不符合 Linux 接口名规则，会返回空列表（表单仅显示「不限网卡」），属正常现象，可用 Playwright 路由拦截模拟选项来验证。
 - **审计**：`data/audit/audit.jsonl` 追加写 + 内存索引；`detail` 为 `{label, value}` 数组。新增操作类型时，同步更新 `src/audit.rs` 的 `ACTION_LABELS` 与 `web/js/ui.js` 的 `LABELS.audit`。
 - **规则导入导出**（`src/transfer.rs`）：导出文档为 `{format:"firewalld-web-rules", version:1, exported_at, exported_by, rules:[...]}`，只含可移植字段（不含 ID / 创建人）。`plan_import` 是 dry-run 与实际导入共用的纯函数：先跳过 `expires_at <= now` 的过期规则，再校验，再按「方向/动作/协议/源/目的/端口/网卡/备注」语义去重（与已有规则及批内规则比较，忽略到期时间与 enabled）。实际导入在 `service.rs::import_rules` 中持有 `fw_lock`，逐条应用后端、一次性落盘（失败回滚），最后写一条汇总审计（结果 `success` / `partial` / `failure`）。修改导入语义时同步更新 README 的「规则批量导入导出」章节与单元测试。
 - **临时规则**：`expires_at` 为 Unix 秒；后台 `sweep_loop` 每 `sweep_interval_secs` 秒清理到期规则（移除后端 → 删除 → 以 `system` 身份记 `expire_rule` 审计），同时清理过期会话并按 `audit_retention_days` 修剪审计。
@@ -50,6 +51,7 @@
 - 子路径部署要求浏览器以带结尾斜杠的地址访问（Nginx 需配置 `location = /firewall { return 301 /firewall/; }` 并用末尾带 `/` 的 `proxy_pass https://127.0.0.1:8443/;` 剥离前缀）。
 - **客户端 IP**：后端一律通过 `ConnectInfo<SocketAddr>` 获取（`ClientIp` 提取器 / `AuthUser.ip`）。`src/api/mod.rs` 的 `resolve_client_ip` 中间件仅在连接对端属于 `config.trusted_proxies`（默认 `127.0.0.1`、`::1`，支持 CIDR）时才采信 `X-Forwarded-For`（从右向左跳过受信任代理取第一个非受信任地址）或 `X-Real-IP`。业务代码不要直接读取 XFF 头。
 - 修改认证/Cookie/代理相关逻辑后，需同时用根路径与子路径代理两种方式验证登录、规则创建与审计记录的客户端 IP。
+- 规则表单（`web/js/pages/rule-form.js`）每个方向只展示一个「对端地址」输入（`#f-peer`，标签 `#peer-label`：入站=源地址、出站=目的地址，切换方向时输入内容沿用），另一侧默认为 `any` 并存入 `state.locked`；编辑已有规则时若另一侧为非 `any` 地址必须在提示、预览中展示并在提交时原样保留，不能覆盖。网卡接口为 `#f-iface` 下拉（默认「不限网卡」`value=""`，选项来自 `/api/interfaces`，编辑引用了未检测到网卡的规则时需保留该选项）。
 - 规则页的「导出」通过 `FW.api.resolve('api/rules/export')`（同样基于应用根地址）发起下载并在前端生成 Blob 文件名，「导入」走 `api.post('/api/rules/import', { filename, content })`。改动导入导出前端后，需在根路径与子路径代理下各验证一次下载 / 预览 / 结果弹窗，且 `FW.api` 之外不要直接 `fetch('api/...')` 相对路径以外的地址。
 
 ## 打包与发布
