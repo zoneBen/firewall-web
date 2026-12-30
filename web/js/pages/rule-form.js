@@ -49,14 +49,26 @@
   }
 
   function buildPreview(state) {
+    const inbound = state.direction === 'inbound';
     const dirLabel = ui.LABELS.direction[state.direction];
     const actLabel = ui.LABELS.action[state.action];
     const protoLabel = ui.LABELS.protocol[state.protocol];
-    const src = state.source.trim() || 'any';
-    const dst = state.destination.trim() || 'any';
+    // “对端地址”输入框：入站为来源地址、出站为目的地址；locked 为另一侧保留的指定地址
+    const peer = state.peer.trim() || 'any';
+    const locked = state.locked.trim();
     const port = state.port.trim();
 
-    let sentence = `<b>${ui.esc(actLabel)}</b> ${ui.esc(dirLabel)} ${ui.esc(protoLabel)} 流量，源 <b>${ui.esc(src)}</b> → 目的 <b>${ui.esc(dst)}</b>`;
+    // 入站规则只展示来源（目的默认本机）；出站规则只展示目的（来源默认本机）；
+    // 另一侧仅在该规则确实指定了非 any 地址时才展示
+    const parts = [];
+    if (inbound) {
+      parts.push(`来源 <b>${ui.esc(peer)}</b>`);
+      if (locked) parts.push(`目的 <b>${ui.esc(locked)}</b>`);
+    } else {
+      parts.push(`目的 <b>${ui.esc(peer)}</b>`);
+      if (locked) parts.push(`来源 <b>${ui.esc(locked)}</b>`);
+    }
+    let sentence = `<b>${ui.esc(actLabel)}</b> ${ui.esc(dirLabel)} ${ui.esc(protoLabel)} 流量，${parts.join('，')}`;
     if (port && ['tcp', 'udp'].includes(state.protocol)) sentence += `，端口 <b>${ui.esc(port)}</b>`;
     if (state.iface.trim()) sentence += `，网卡 <b>${ui.esc(state.iface.trim())}</b>`;
 
@@ -74,15 +86,21 @@
     sentence += `，<span class="${expiryClass}">${ui.esc(expiryText)}</span>`;
 
     const items = [
-      ['方向', dirLabel + (state.direction === 'inbound' ? '（INPUT）' : '（OUTPUT）')],
+      ['方向', dirLabel + (inbound ? '（INPUT）' : '（OUTPUT）')],
       ['动作', actLabel],
       ['协议', protoLabel],
       ['端口', port || '全部端口'],
-      ['源地址', src],
-      ['目的地址', dst],
-      ['网卡接口', state.iface.trim() || '不限'],
-      ['有效期', expiryText.replace('临时 · ', '')],
     ];
+    if (inbound) {
+      items.push(['源地址', peer]);
+      if (locked) items.push(['目的地址', locked]);
+    } else {
+      items.push(['目的地址', peer]);
+      if (locked) items.push(['源地址', locked]);
+    }
+    items.push(['网卡接口', state.iface.trim() || '不限']);
+    items.push(['有效期', expiryText.replace('临时 · ', '')]);
+
     const listHtml = items
       .map(([k, v]) => `<div><dt>${ui.esc(k)}</dt><dd>${ui.esc(v)}</dd></div>`)
       .join('');
@@ -93,20 +111,24 @@
   FW.pages.ruleForm = {
     render: async function (view, params, token) {
       const editing = params.mode === 'edit';
-      let original = null;
-      if (editing) {
-        if (!params.id || Number.isNaN(params.id)) throw new Error('无效的规则编号');
-        const data = await api.get(`/api/rules/${params.id}`);
-        if (token !== FW.state.navToken) return;
-        original = data.rule;
-      }
+      if (editing && (!params.id || Number.isNaN(params.id))) throw new Error('无效的规则编号');
+
+      // 并行获取网卡列表与（编辑时的）规则详情；网卡接口获取失败不影响表单使用
+      const ifacePromise = api.get('/api/interfaces').catch(() => ({ items: [] }));
+      const rulePromise = editing ? api.get(`/api/rules/${params.id}`) : Promise.resolve(null);
+      const [ifaceData, data] = await Promise.all([ifacePromise, rulePromise]);
+      if (token !== FW.state.navToken) return;
+      const original = data ? data.rule : null;
+      const interfaces = Array.isArray(ifaceData && ifaceData.items) ? ifaceData.items.slice() : [];
 
       const state = {
         direction: original ? original.direction : 'inbound',
         action: original ? original.action : 'allow',
         protocol: original ? original.protocol : 'tcp',
-        source: original && original.source !== 'any' ? original.source : '',
-        destination: original && original.destination !== 'any' ? original.destination : '',
+        // peer：当前方向需要填写的“对端地址”（入站=来源，出站=目的）；
+        // locked：另一侧地址，默认 any（本机），编辑已有规则时若指定了非 any 地址则原样保留
+        peer: '',
+        locked: '',
         port: original && original.port_start
           ? (original.port_end && original.port_end !== original.port_start
               ? `${original.port_start}-${original.port_end}`
@@ -117,9 +139,23 @@
         expiry: original && original.expires_at ? 'custom' : 'permanent',
         customAt: original && original.expires_at ? ui.toLocalInput(original.expires_at) : '',
       };
+      {
+        const origInbound = !original || original.direction === 'inbound';
+        const origPeer = original ? (origInbound ? original.source : original.destination) : 'any';
+        const origLocked = original ? (origInbound ? original.destination : original.source) : 'any';
+        state.peer = origPeer !== 'any' ? origPeer : '';
+        state.locked = origLocked !== 'any' ? origLocked : '';
+      }
       const enabledOnSave = original ? original.enabled : true;
       const backendName = (FW.state.status && FW.state.status.backend && FW.state.status.backend.display_name) || '防火墙后端';
       const dirLabel = ui.LABELS.direction[state.direction];
+
+      // 网卡下拉选项：默认「不限网卡」；若规则引用了当前未检测到的网卡则保留该选项
+      const ifaceList = interfaces.filter((n) => typeof n === 'string' && n);
+      if (state.iface && !ifaceList.includes(state.iface)) ifaceList.push(state.iface);
+      ifaceList.sort();
+      const ifaceOptionsHtml = `<option value="">不限网卡</option>` +
+        ifaceList.map((n) => `<option value="${ui.esc(n)}">${ui.esc(n)}</option>`).join('');
 
       view.innerHTML = `
         <div class="page-head">
@@ -141,7 +177,7 @@
                     <button type="button" data-value="inbound">入站</button>
                     <button type="button" data-value="outbound">出站</button>
                   </div>
-                  <p class="hint">入站：外部访问本机（INPUT 链）；出站：本机访问外部（OUTPUT 链）</p>
+                  <p class="hint">入站（INPUT）：外部访问本机，只填来源地址；出站（OUTPUT）：本机访问外部，只填目的地址</p>
                 </div>
               </div>
 
@@ -180,26 +216,19 @@
               </div>
 
               <div class="form-row">
-                <label class="form-label">地址范围</label>
+                <label class="form-label">地址与网卡</label>
                 <div class="form-control">
                   <div class="pair">
                     <div>
-                      <label class="sub-label" for="f-source">源地址（IP / CIDR）</label>
-                      <input id="f-source" class="input mono" placeholder="any 或 192.168.1.0/24" maxlength="64">
+                      <label class="sub-label" for="f-peer" id="peer-label">源地址（IP / CIDR）</label>
+                      <input id="f-peer" class="input mono" placeholder="any 或 192.168.1.0/24" maxlength="64">
                     </div>
                     <div>
-                      <label class="sub-label" for="f-dest">目的地址（IP / CIDR）</label>
-                      <input id="f-dest" class="input mono" placeholder="any 或 10.0.0.5" maxlength="64">
+                      <label class="sub-label" for="f-iface">网卡接口</label>
+                      <select id="f-iface" class="select">${ifaceOptionsHtml}</select>
                     </div>
                   </div>
-                  <p class="hint">留空或填写 any 表示任意地址；支持 IPv4 / IPv6 网段（如 10.0.0.0/8）</p>
-                </div>
-              </div>
-
-              <div class="form-row">
-                <label class="form-label" for="f-iface">网卡接口<span class="opt">可选</span></label>
-                <div class="form-control">
-                  <input id="f-iface" class="input mono" placeholder="例如 eth0，留空表示不限网卡" maxlength="15" style="max-width:280px">
+                  <p class="hint" id="addr-hint"></p>
                 </div>
               </div>
 
@@ -252,9 +281,10 @@
       const segAction = $('seg-action');
       const protoSel = $('f-protocol');
       const portInput = $('f-port');
-      const sourceInput = $('f-source');
-      const destInput = $('f-dest');
-      const ifaceInput = $('f-iface');
+      const peerInput = $('f-peer');
+      const peerLabel = $('peer-label');
+      const addrHint = $('addr-hint');
+      const ifaceSel = $('f-iface');
       const commentInput = $('f-comment');
       const customWrap = $('custom-time');
       const customInput = $('f-custom');
@@ -265,17 +295,16 @@
       // 初始值回填
       protoSel.value = state.protocol;
       portInput.value = state.port;
-      sourceInput.value = state.source;
-      destInput.value = state.destination;
-      ifaceInput.value = state.iface;
+      peerInput.value = state.peer;
+      ifaceSel.value = state.iface;
       commentInput.value = state.comment;
       customInput.value = state.customAt;
 
       function sync() {
-        state.source = sourceInput.value;
-        state.destination = destInput.value;
+        const inbound = state.direction === 'inbound';
+        state.peer = peerInput.value;
         state.port = portInput.value;
-        state.iface = ifaceInput.value;
+        state.iface = ifaceSel.value;
         state.comment = commentInput.value;
         state.protocol = protoSel.value;
         state.customAt = customInput.value;
@@ -284,6 +313,17 @@
         segAction.className = `segmented seg-strong seg-${state.action}`;
         segAction.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.value === state.action));
         $('action-hint').textContent = ACTION_HINTS[state.action] || '';
+
+        // 对端地址的标签 / 占位符 / 说明随方向切换
+        peerLabel.textContent = inbound ? '源地址（IP / CIDR）' : '目的地址（IP / CIDR）';
+        peerInput.placeholder = inbound ? 'any 或 192.168.1.0/24' : 'any 或 10.0.0.5';
+        const hiddenVal = state.locked.trim();
+        let hint = inbound
+          ? '留空或填写 any 表示任意来源；入站规则的目的地址默认是本机，无需填写'
+          : '留空或填写 any 表示任意目的；出站规则的源地址默认是本机，无需填写';
+        hint += '。支持 IPv4 / IPv6 网段（如 10.0.0.0/8）';
+        if (hiddenVal) hint += `；当前规则已指定${inbound ? '目的' : '源'}地址 ${hiddenVal}，保存时保持不变`;
+        addrHint.textContent = hint;
 
         const portsAllowed = ['tcp', 'udp'].includes(state.protocol);
         portInput.disabled = !portsAllowed;
@@ -312,7 +352,10 @@
       segDir.addEventListener('click', (e) => {
         const b = e.target.closest('button[data-value]');
         if (!b) return;
-        state.direction = b.dataset.value;
+        const next = b.dataset.value;
+        if (next === state.direction) return;
+        // 对端地址输入框随方向切换含义（来源 ↔ 目的），已填写的内容保持不变
+        state.direction = next;
         sync();
       });
       segAction.addEventListener('click', (e) => {
@@ -328,7 +371,7 @@
         // 延迟到 radio 状态更新后同步
         setTimeout(sync, 0);
       });
-      [protoSel, portInput, sourceInput, destInput, ifaceInput, commentInput, customInput].forEach((el) => {
+      [protoSel, portInput, peerInput, ifaceSel, commentInput, customInput].forEach((el) => {
         el.addEventListener('input', sync);
         el.addEventListener('change', sync);
       });
@@ -346,18 +389,17 @@
         }
         const expiry = computeExpiry(state.expiry, state.customAt);
         if (expiry.error) { ui.toast(expiry.error, 'error'); if (state.expiry === 'custom') customInput.focus(); return; }
-        if (state.iface.trim() && !/^[A-Za-z0-9_.:@-]{1,15}$/.test(state.iface.trim())) {
-          ui.toast('网卡接口名称无效（最多 15 位字母、数字或 _ . : @ -）', 'error');
-          ifaceInput.focus();
-          return;
-        }
 
+        const inbound = state.direction === 'inbound';
+        const peerAddr = state.peer.trim() || 'any';
+        const lockedAddr = state.locked.trim() || 'any';
         const payload = {
           direction: state.direction,
           action: state.action,
           protocol: state.protocol,
-          source: state.source.trim() || 'any',
-          destination: state.destination.trim() || 'any',
+          // 入站只填来源（目的默认 any/本机）；出站只填目的（来源默认 any/本机）；另一侧如有指定地址则原样保留
+          source: inbound ? peerAddr : lockedAddr,
+          destination: inbound ? lockedAddr : peerAddr,
           port_start: ports.start,
           port_end: ports.end,
           interface: state.iface.trim() || null,
