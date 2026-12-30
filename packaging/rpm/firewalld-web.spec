@@ -1,6 +1,8 @@
 # firewalld-web RPM spec（二进制预编译，由 CI 传入 version 宏）
 %global debug_package %{nil}
 %global __os_install_post %{nil}
+# 显式使用 gzip 载荷：CentOS 7 的 rpm 4.11 不支持 zstd 载荷（新版 rpm 默认 zstd）
+%define _binary_payload w9.gzdio
 
 Name:           firewalld-web
 Version:        %{version}

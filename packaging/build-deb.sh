@@ -97,5 +97,6 @@ chmod 0644 "${PKG}/DEBIAN/control"
 chmod 0644 "${PKG}/DEBIAN/md5sums"
 
 OUT_FILE="${OUT_DIR}/${APP}_${VERSION}_${DEB_ARCH}.deb"
-dpkg-deb --root-owner-group --build "${PKG}" "${OUT_FILE}" >/dev/null
+# 显式使用 xz 压缩：新版 dpkg-deb 默认 zstd，而 Ubuntu 18.04（dpkg 1.19）不支持 zstd 载荷
+dpkg-deb -Zxz --root-owner-group --build "${PKG}" "${OUT_FILE}" >/dev/null
 echo "已生成 deb 包: ${OUT_FILE}"
