@@ -13,6 +13,7 @@
 - **用户与认证**：Argon2id 密码哈希、会话 Cookie（HttpOnly + Secure + SameSite=Strict）、登录失败限流、强制密码强度、管理员 / 操作员两种角色、修改密码后注销其他会话。
 - **默认 HTTPS**：首次启动（`--init`）自动生成自签名 TLS 证书，服务仅监听 HTTPS（默认 `0.0.0.0:8443`），启用 HSTS / CSP 等安全响应头，支持 HTTP/2。可替换为自己的证书。
 - **自动适配后端**：按 `ufw → firewalld → iptables` 顺序自动探测；也可通过配置或环境变量指定；非 Linux 环境或不指定时使用 `mock` 模拟后端（便于本地开发演示）。
+- **Nginx 反向代理 / 子路径部署**：前端资源与 API 请求全部使用相对路径，可直接被 Nginx 代理到任意子路径（如 `https://fw.example.com/firewall/`）；受信任代理转发的 `X-Forwarded-For` / `X-Real-IP` 会用于记录真实客户端 IP。
 
 ## 页面一览
 
@@ -98,6 +99,43 @@ sudo ./uninstall.sh --purge  # 同时删除 /opt/apps/firewalld-web
 
 将证书与私钥覆盖到 `/opt/apps/firewalld-web/config/tls/cert.pem` 与 `key.pem`（PEM 格式，私钥权限 0600），然后 `systemctl restart firewalld-web`。若需使用 443 端口，修改 `config.json` 的 `https_port` 后重启服务。
 
+### Nginx 反向代理与子路径部署
+
+前端资源（css / js）与所有 API 请求均使用**相对路径**（以当前页面所在目录为根），因此可以直接被 Nginx 代理到任意子路径，例如 `https://fw.example.com/firewall/`，无需重新编译。
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name fw.example.com;
+    ssl_certificate     /etc/nginx/ssl/fullchain.pem;
+    ssl_certificate_key /etc/nginx/ssl/privkey.pem;
+
+    # 子路径必须以结尾斜杠访问，否则相对路径资源会解析到站点根目录
+    location = /firewall {
+        return 301 /firewall/;
+    }
+
+    location /firewall/ {
+        # 末尾的 / 会把 /firewall/ 前缀剥离后再转发给 firewalld-web（上游仍为 HTTPS）
+        proxy_pass https://127.0.0.1:8443/;
+        proxy_ssl_verify off;              # 上游使用自签名证书时关闭校验
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+要点：
+
+- 浏览器访问 `https://fw.example.com/firewall/`（带结尾 `/`），页面内的 css/js 与 `api/...` 请求都会自动带上 `/firewall/` 前缀。页面内部使用 hash 路由（如 `#/rules/inbound`），刷新或分享当前页面链接不会破坏子路径。
+- 面板自身仍只监听 HTTPS（默认 8443）；Nginx 到上游同样走 HTTPS，使用自签名证书时以 `proxy_ssl_verify off` 跳过校验。若 Nginx 与面板同机部署，可把 `config.json` 的 `listen` 改为 `127.0.0.1`，仅允许本机代理访问。
+- **真实客户端 IP**：经代理访问时，连接对端是 Nginx 的地址。当对端属于 `config.json` 的 `trusted_proxies`（默认 `["127.0.0.1", "::1"]`，支持单个 IP 或 CIDR）时，服务端会从 `X-Forwarded-For`（从右向左跳过受信任代理取第一个非受信任地址，客户端伪造的最左侧条目不生效）或 `X-Real-IP` 解析真实客户端 IP，用于审计日志与登录限流。Nginx 不在本机时，请把它的地址加入 `trusted_proxies` 后重启服务；来自非受信任来源的这些请求头会被忽略。
+- 会话 Cookie 为 `Path=/; HttpOnly; Secure; SameSite=Strict`，经 Nginx 的 HTTPS 访问时正常工作。
+- 代理到站点根路径（如 `https://fw.example.com/`）时，`proxy_pass https://127.0.0.1:8443/;` 同样适用。
+
 ### 防火墙本身放行管理端口
 
 面板不会自动修改所在机器的防火墙来放行自身端口（避免意外改动）。如果后端处于“拒绝入站”默认策略，请先在面板中添加一条允许访问管理端口的入站规则：
@@ -116,6 +154,7 @@ sudo ./uninstall.sh --purge  # 同时删除 /opt/apps/firewalld-web
 | `sweep_interval_secs` | `30` | 临时规则到期扫描间隔（秒） |
 | `audit_retention_days` | `365` | 审计日志保留天数 |
 | `backend` | `auto` | `auto` / `ufw` / `firewalld` / `iptables` / `mock` |
+| `trusted_proxies` | `["127.0.0.1", "::1"]` | 受信任的反向代理地址（IP 或 CIDR），来自这些地址的 `X-Forwarded-For` / `X-Real-IP` 用于解析真实客户端 IP |
 
 环境变量：`FWEB_HOME`（运行目录）、`FWEB_PORT`、`FWEB_BIND`、`FWEB_BACKEND`、`FWEB_ADMIN_PASSWORD`（首次初始化时指定管理员密码，避免使用随机密码）。
 
@@ -129,6 +168,7 @@ firewalld-web [--home <目录>] [--port <端口>] [--bind <地址>] [--init] [--
 
 - 所有写操作接口要求自定义请求头 `X-Requested-With: XMLHttpRequest`，配合 `SameSite=Strict` 的会话 Cookie 防御 CSRF。
 - 会话 Cookie 仅 `HttpOnly; Secure; SameSite=Strict`，会话保存在内存中，服务重启后需重新登录。
+- 仅在连接对端属于 `trusted_proxies`（默认本机回环地址）时才采信 `X-Forwarded-For` / `X-Real-IP`，且 `X-Forwarded-For` 从右向左跳过受信任代理取首个非受信任地址，避免客户端伪造来源 IP。
 - 同一 IP + 用户名连续 5 次登录失败锁定 5 分钟；失败与锁定均写入审计。
 - 密码使用 Argon2id 哈希；新密码要求 8-128 位且同时包含字母与数字。
 - 静态资源响应带 CSP（`script-src 'self'`，禁止内联脚本）、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、HSTS。
