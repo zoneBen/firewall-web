@@ -12,7 +12,7 @@
 3. **验证清单**（Rust 改动）：
    - `cargo +stable-x86_64-pc-windows-msvc fmt`（保持 rustfmt 格式）
    - `cargo +stable-x86_64-pc-windows-msvc clippy --all-targets`（应无警告）
-   - `cargo +stable-x86_64-pc-windows-msvc test`（当前 56 个测试应全部通过）
+   - `cargo +stable-x86_64-pc-windows-msvc test`（当前 95 个测试应全部通过）
    - 涉及发布行为时再跑 `cargo +stable-x86_64-pc-windows-msvc build --release`
 4. **验证清单**（前端 / 交互改动）：用 mock 后端启动本地服务后实际操作验证：
    ```bash
@@ -33,16 +33,19 @@
 
 - **后端**（`src/`）：axum 0.8 + hyper 1 + tokio-rustls（ring），仅监听 HTTPS（默认 `0.0.0.0:8443`），首次启动或 `--init` 用 rcgen 生成自签名证书。
 - **前端**（`web/`）：原生 HTML/CSS/JS，无 Node 构建步骤，通过 `rust-embed` 嵌入二进制（debug 模式运行时从磁盘 `web/` 读取）。hash 路由（`#/dashboard`、`#/rules/inbound` 等）。
-- **状态**（`src/state.rs`）：`AppState` 持有 `rules: tokio::Mutex<RuleStore>`、`fw_lock: tokio::Mutex<()>`、`users/sessions/settings: std::sync::RwLock`、`audit: AuditLog`、`firewall: Arc<dyn Firewall>`。
+- **状态**（`src/state.rs`）：`AppState` 持有 `rules: tokio::Mutex<RuleStore>`、`fw_lock: tokio::Mutex<()>`、`users/sessions/settings: std::sync::RwLock`、`audit: AuditLog`、`firewall: Arc<dyn Firewall>`、`fail2ban: tokio::Mutex<Fail2banRuntime>`。
 - **业务编排**（`src/service.rs`）：所有规则/设置/防火墙启停变更都走这里——持有 `fw_lock` 串行化 → 先应用到防火墙后端 → 成功再持久化（`data/rules.json`）→ 写审计；后端失败会回滚并记录失败审计。
-- **防火墙后端**（`src/firewall/`）：`Firewall` trait + `ufw` / `firewalld` / `iptables`（自有链 `FWEB_IN`/`FWEB_OUT`，IPv6 用 `ip6tables`）/ `mock`。命令构造为纯函数并配单元测试；新增后端需实现 trait 并补测试。
+- **防火墙后端**（`src/firewall/`）：`Firewall` trait + `ufw` / `firewalld` / `iptables`（自有链 `FWEB_IN`/`FWEB_OUT`，另有封禁链 `FWEB_BAN` 挂在 INPUT 最前、优先于 `FWEB_IN`；IPv6 用 `ip6tables`）/ `mock`。除规则方法外还实现 `apply_ban` / `remove_ban` / `sync_bans`（IP 封禁与解封）。命令构造为纯函数并配单元测试；新增后端需实现 trait 并补测试。
 - **目录规范**：运行时全部位于 `/opt/apps/firewalld-web/{bin,config,data,logs,run}`（`src/config.rs` 的 `Paths`）。改动目录结构需同步 `packaging/systemd/firewalld-web.service`、打包脚本与 README。
+- **内置 fail2ban**（`src/fail2ban/`）：`src/fail2ban/model.rs`（`Fail2banConfig` 持久化在 `config/fail2ban.json`、`RiskRecord` 持久化在 `data/fail2ban/risk.json`）；`engine.rs` 纯函数（`register_failure`：窗口内失败达 `max_retry` 触发封禁；`ban_duration_secs`：首次 `base_bantime_secs`，之后每次 ×`ban_multiplier`，累计第 `permanent_after_offenses` 次起永久封禁返回 `None`）；`filters.rs`（sshd 失败登录 / PAM 与 Nginx·Apache 401/403 过滤器）；`tail.rs`（按偏移 + 文件身份增量读日志，首次见到已存在文件从末尾跳过历史，处理轮转/截断/超长行）；`service.rs` 为 `impl AppState` 的业务方法。锁顺序：先 `fw_lock` 再 `fail2ban`（禁止反向）；`fail2ban_tick` 由 `main.rs` 的 `fail2ban_loop` 每 2 秒调用（读日志 → 到期解封 → 处理失败/封禁）。风险 IP **永久保留**：手动解封/到期解封只清封禁状态并保留 `offense_count`，只有 `fail2ban_forget`（删除风险记录）才清零；封禁中 IP 的失败不再计数也不延长封禁；`ban_action` 记录在记录上，解封必须用封禁时的动作。面板登录失败在 `auth_api.rs` 中调用 `fail2ban_panel_failure`。启动/启用防火墙时 `sync_backend` / `set_firewall_enabled` 在持 `fw_lock` 下调用 `sync_fail2ban_locked` 清理到期封禁并 `sync_bans`。新增/修改封禁语义、审计动作或配置字段时同步更新 README 的「内置 fail2ban」章节、`src/audit.rs::ACTION_LABELS`、`web/js/ui.js::LABELS.audit` 与单元测试。
+- **f2b 前端页面**：`web/js/pages/fail2ban.js`（路由 `#/fail2ban`，侧边栏「入侵防护」）；接口走 `GET /api/fail2ban`、`PUT /api/fail2ban/config`、`POST /api/fail2ban/{ban,unban,forget}`。
 - **认证**：Argon2id 密码哈希；随机会话 token 存内存；Cookie `fweb_session` 为 `HttpOnly; Secure; SameSite=Strict; Path=/`；写操作要求 `X-Requested-With: XMLHttpRequest`（CSRF）；同 IP+用户名 5 次失败锁定 5 分钟。首次初始化生成 `config/initial_admin_password`，修改密码后自动删除。
 - **安全响应头**：CSP `script-src 'self'`（禁止内联脚本与内联事件处理器，事件一律 `addEventListener` 绑定）、`X-Frame-Options: DENY` 等，见 `src/api/mod.rs`。
 - **网卡接口**（`src/netif.rs`）：通过 `if-addrs` 枚举主机网卡（排除回环接口，仅保留合法 Linux 接口名，去重排序），`GET /api/interfaces` 提供给规则表单下拉。Windows 开发机上本机网卡名通常不符合 Linux 接口名规则，会返回空列表（表单仅显示「不限网卡」），属正常现象，可用 Playwright 路由拦截模拟选项来验证。
 - **审计**：`data/audit/audit.jsonl` 追加写 + 内存索引；`detail` 为 `{label, value}` 数组。新增操作类型时，同步更新 `src/audit.rs` 的 `ACTION_LABELS` 与 `web/js/ui.js` 的 `LABELS.audit`。
 - **规则导入导出**（`src/transfer.rs`）：导出文档为 `{format:"firewalld-web-rules", version:1, exported_at, exported_by, rules:[...]}`，只含可移植字段（不含 ID / 创建人）。`plan_import` 是 dry-run 与实际导入共用的纯函数：先跳过 `expires_at <= now` 的过期规则，再校验，再按「方向/动作/协议/源/目的/端口/网卡/备注」语义去重（与已有规则及批内规则比较，忽略到期时间与 enabled）。实际导入在 `service.rs::import_rules` 中持有 `fw_lock`，逐条应用后端、一次性落盘（失败回滚），最后写一条汇总审计（结果 `success` / `partial` / `failure`）。修改导入语义时同步更新 README 的「规则批量导入导出」章节与单元测试。
 - **临时规则**：`expires_at` 为 Unix 秒；后台 `sweep_loop` 每 `sweep_interval_secs` 秒清理到期规则（移除后端 → 删除 → 以 `system` 身份记 `expire_rule` 审计），同时清理过期会话并按 `audit_retention_days` 修剪审计。
+- **内置 fail2ban 审计**：自动封禁/到期解封以操作人 `system`、来源 `fail2ban` 记 `ban_ip` / `unban_ip`；管理员手动操作（封禁 / 解封 / 删除风险记录 / 修改防护设置）以实际用户名与客户端 IP 记 `ban_ip` / `unban_ip` / `forget_ip` / `update_fail2ban`。
 
 ## 前端 / 反向代理注意事项（重要）
 
