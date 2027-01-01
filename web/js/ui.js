@@ -67,11 +67,13 @@
       change_password: '修改密码', create_user: '创建用户', update_user: '修改用户',
       delete_user: '删除用户', update_settings: '修改设置', firewall_enable: '启用防火墙',
       firewall_disable: '停用防火墙',
+      update_fail2ban: '修改防护设置', ban_ip: '封禁 IP', unban_ip: '解封 IP', forget_ip: '删除风险记录',
     },
     auditOrder: [
       'create_rule', 'update_rule', 'delete_rule', 'toggle_rule', 'expire_rule', 'import_rules', 'export_rules',
       'login', 'logout', 'login_failed', 'change_password',
       'create_user', 'update_user', 'delete_user', 'update_settings', 'firewall_enable', 'firewall_disable',
+      'update_fail2ban', 'ban_ip', 'unban_ip', 'forget_ip',
     ],
   });
 

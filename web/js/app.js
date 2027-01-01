@@ -10,6 +10,7 @@
     { key: 'inbound', label: '入站规则', icon: 'inbound', href: '#/rules/inbound' },
     { key: 'outbound', label: '出站规则', icon: 'outbound', href: '#/rules/outbound' },
     { key: 'new', label: '新建规则', icon: 'plusSquare', href: '#/rules/new' },
+    { key: 'fail2ban', label: '入侵防护', icon: 'shield', href: '#/fail2ban' },
     { key: 'audit', label: '审计日志', icon: 'history', href: '#/audit' },
     { key: 'users', label: '用户设置', icon: 'userCog', href: '#/users' },
     { key: 'settings', label: '系统设置', icon: 'settings', href: '#/settings' },
@@ -223,6 +224,7 @@
     if (a === 'rules' && b === 'new') return { key: 'new', page: 'ruleForm', params: { mode: 'new' } };
     if (a === 'rules' && b && c === 'edit') return { key: '', page: 'ruleForm', params: { mode: 'edit', id: Number(b) } };
     if (a === 'rules' && (b === 'inbound' || b === 'outbound')) return { key: b, page: 'rules', params: { direction: b } };
+    if (a === 'fail2ban') return { key: 'fail2ban', page: 'fail2ban', params: {} };
     if (a === 'audit') return { key: 'audit', page: 'audit', params: {} };
     if (a === 'users') return { key: 'users', page: 'users', params: {} };
     if (a === 'settings') return { key: 'settings', page: 'settings', params: {} };
@@ -230,7 +232,7 @@
   }
 
   const PAGE_TITLES = {
-    dashboard: '仪表盘', rules: '规则管理', ruleForm: '规则配置', audit: '操作审计日志', users: '用户设置', settings: '系统设置',
+    dashboard: '仪表盘', rules: '规则管理', ruleForm: '规则配置', fail2ban: '入侵防护', audit: '操作审计日志', users: '用户设置', settings: '系统设置',
   };
 
   async function route() {

@@ -208,7 +208,7 @@ impl AppState {
             "update_fail2ban",
             "success",
             format!(
-                "修改入侵防护设置：{} 次 / {} 内封禁，首次 {}，{} 倍递增，第 {} 次封禁起永久",
+                "修改入侵防护设置：{} 次 / {}内封禁，首次 {}，{} 倍递增，第 {} 次封禁起永久",
                 new_cfg.max_retry,
                 engine::format_duration_secs(new_cfg.find_time_secs),
                 engine::format_duration_secs(new_cfg.base_bantime_secs),
@@ -545,7 +545,7 @@ impl AppState {
                                 "ban_ip",
                                 "success",
                                 format!(
-                                    "自动封禁 IP {}：{} 内失败达到 {} 次，第 {} 次封禁，时长 {}",
+                                    "自动封禁 IP {}：{}内失败达到 {} 次，第 {} 次封禁，时长 {}",
                                     key,
                                     engine::format_duration_secs(cfg.find_time_secs),
                                     cfg.max_retry,

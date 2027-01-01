@@ -226,3 +226,15 @@
 @media (max-width: 720px) {
   .import-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
+
+/* ---------- 入侵防护（内置 fail2ban） ---------- */
+.f2b-checks { display: flex; flex-wrap: wrap; gap: 10px 18px; }
+.f2b-checks label { display: inline-flex; align-items: center; gap: 7px; font-size: 13.5px; color: var(--text-2); cursor: pointer; }
+.f2b-checks input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--primary); }
+.f2b-ban-box { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.f2b-ban-box .input { width: 170px; }
+.f2b-ban-box .select { width: auto; }
+@media (max-width: 720px) {
+  .f2b-ban-box { width: 100%; }
+  .f2b-ban-box .input { flex: 1; min-width: 140px; }
+}
