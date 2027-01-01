@@ -292,6 +292,10 @@ pub const ACTION_LABELS: &[(&str, &str)] = &[
     ("update_settings", "修改设置"),
     ("firewall_enable", "启用防火墙"),
     ("firewall_disable", "停用防火墙"),
+    ("update_fail2ban", "修改防护设置"),
+    ("ban_ip", "封禁 IP"),
+    ("unban_ip", "解封 IP"),
+    ("forget_ip", "删除风险记录"),
 ];
 
 #[cfg(test)]

@@ -61,6 +61,7 @@ pub async fn login(
             "登录失败：用户名或密码错误",
             vec![AuditField::new("用户名", username.clone())],
         );
+        state.fail2ban_panel_failure(&ip).await;
         return Err(AppError::Unauthorized("用户名或密码错误".into()));
     };
 
@@ -79,6 +80,7 @@ pub async fn login(
             "登录失败：用户名或密码错误",
             vec![AuditField::new("用户名", user.username.clone())],
         );
+        state.fail2ban_panel_failure(&ip).await;
         return Err(AppError::Unauthorized("用户名或密码错误".into()));
     }
 

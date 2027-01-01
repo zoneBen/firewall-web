@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::models::{Direction, Policy, Rule};
+use crate::models::{BanAction, Direction, Policy, Rule};
 
 #[derive(Debug, thiserror::Error)]
 pub enum FirewallError {
@@ -44,6 +44,12 @@ pub trait Firewall: Send + Sync {
     async fn sync(&self, _rules: &[Rule]) -> FirewallResult<()> {
         Ok(())
     }
+    /// 封禁一个 IP（自动封禁与手动封禁共用，需幂等）
+    async fn apply_ban(&self, ip: &str, action: BanAction) -> FirewallResult<()>;
+    /// 解除一个 IP 的封禁（封禁已不存在时视为成功）
+    async fn remove_ban(&self, ip: &str, action: BanAction) -> FirewallResult<()>;
+    /// 启动 / 启用防火墙后用活跃封禁列表重建封禁状态（幂等）
+    async fn sync_bans(&self, bans: &[(String, BanAction)]) -> FirewallResult<()>;
 }
 
 /// 运行命令并返回标准输出（trim 后）；非零退出码视为错误

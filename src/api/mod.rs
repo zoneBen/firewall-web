@@ -1,5 +1,6 @@
 pub mod audit_api;
 pub mod auth_api;
+pub mod fail2ban_api;
 pub mod rules_api;
 pub mod system_api;
 pub mod users_api;
@@ -57,6 +58,11 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .delete(rules_api::delete_rule),
         )
         .route("/rules/{id}/toggle", post(rules_api::toggle_rule))
+        .route("/fail2ban", get(fail2ban_api::get_fail2ban))
+        .route("/fail2ban/config", put(fail2ban_api::update_config))
+        .route("/fail2ban/ban", post(fail2ban_api::manual_ban))
+        .route("/fail2ban/unban", post(fail2ban_api::manual_unban))
+        .route("/fail2ban/forget", post(fail2ban_api::forget))
         .route("/audit", get(audit_api::list_audit))
         .route(
             "/users",

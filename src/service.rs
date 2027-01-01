@@ -460,6 +460,7 @@ impl AppState {
             )),
             Err(e) => logging::error(format!("同步规则到防火墙后端失败: {}", e)),
         }
+        self.sync_fail2ban_locked().await;
     }
 
     /// 修改默认策略并应用到后端
@@ -563,6 +564,7 @@ impl AppState {
             if let Err(e) = self.firewall.sync(&rules).await {
                 logging::warn(format!("启用防火墙后同步规则失败: {}", e));
             }
+            self.sync_fail2ban_locked().await;
         }
         self.audit.record(
             actor,

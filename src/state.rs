@@ -4,6 +4,7 @@ use tokio::sync::Mutex;
 use crate::audit::AuditLog;
 use crate::auth::{LoginLimiter, SessionStore};
 use crate::config::{AppConfig, Paths};
+use crate::fail2ban::Fail2banRuntime;
 use crate::firewall::Firewall;
 use crate::models::Settings;
 use crate::rules::RuleStore;
@@ -24,6 +25,8 @@ pub struct AppState {
     pub firewall: Arc<dyn Firewall>,
     pub settings: RwLock<Settings>,
     pub limiter: LoginLimiter,
+    /// 内置 fail2ban：配置、风险 IP 记录、日志读取游标
+    pub fail2ban: Mutex<Fail2banRuntime>,
     pub started_at: i64,
 }
 
@@ -38,6 +41,7 @@ impl AppState {
         firewall: Arc<dyn Firewall>,
     ) -> Self {
         let settings = load_settings(&paths);
+        let fail2ban = Fail2banRuntime::load(&paths);
         AppState {
             paths,
             config,
@@ -49,6 +53,7 @@ impl AppState {
             firewall,
             settings: RwLock::new(settings),
             limiter: LoginLimiter::new(),
+            fail2ban: Mutex::new(fail2ban),
             started_at: util::now(),
         }
     }

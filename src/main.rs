@@ -3,6 +3,7 @@ mod audit;
 mod auth;
 mod config;
 mod error;
+mod fail2ban;
 mod firewall;
 mod logging;
 mod models;
@@ -298,6 +299,10 @@ async fn run(mut args: CliArgs) -> AppResult<()> {
     let sweep_state = state.clone();
     tokio::spawn(async move { sweep_loop(sweep_state).await });
 
+    // 后台任务：内置 fail2ban 日志检测与封禁到期解封
+    let fail2ban_state = state.clone();
+    tokio::spawn(async move { fail2ban_loop(fail2ban_state).await });
+
     let server_config = tls::load_server_config(&paths.cert_file(), &paths.key_file())?;
     let acceptor = tls::acceptor(server_config);
     let listener = TcpListener::bind(&listen)
@@ -509,6 +514,19 @@ async fn sweep_loop(state: Arc<AppState>) {
             let retention = state.config.audit_retention_days.max(1);
             state.audit.prune_before(now - retention * 86_400);
         }
+    }
+}
+
+/// 内置 fail2ban 检测/解封轮询间隔（秒）
+const FAIL2BAN_TICK_SECS: u64 = 2;
+
+/// 后台任务：增量读取 SSH / Web 日志并处理失败计数与封禁到期
+async fn fail2ban_loop(state: Arc<AppState>) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(FAIL2BAN_TICK_SECS));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        state.fail2ban_tick().await;
     }
 }
 

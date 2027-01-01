@@ -142,6 +142,49 @@ impl FromStr for Protocol {
     }
 }
 
+/// 封禁动作（fail2ban 类功能使用）：丢弃（静默）或拒绝
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BanAction {
+    #[default]
+    Drop,
+    Reject,
+}
+
+impl BanAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BanAction::Drop => "drop",
+            BanAction::Reject => "reject",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            BanAction::Drop => "丢弃",
+            BanAction::Reject => "拒绝",
+        }
+    }
+}
+
+impl fmt::Display for BanAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+impl FromStr for BanAction {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "drop" | "deny" => Ok(BanAction::Drop),
+            "reject" => Ok(BanAction::Reject),
+            other => Err(format!("未知封禁动作: {}", other)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Policy {

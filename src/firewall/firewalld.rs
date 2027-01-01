@@ -2,7 +2,7 @@ use async_trait::async_trait;
 
 use super::{run, Firewall, FirewallError, FirewallResult};
 use crate::logging;
-use crate::models::{Action, Direction, Policy, Protocol, Rule};
+use crate::models::{Action, BanAction, Direction, Policy, Protocol, Rule};
 
 /// firewalld 后端：通过 `firewall-cmd` 富规则（rich rule）管理规则
 pub struct FirewalldFirewall;
@@ -64,6 +64,30 @@ pub fn rich_rule(rule: &Rule) -> String {
 fn is_not_enabled_error(msg: &str) -> bool {
     let m = msg.to_ascii_uppercase();
     m.contains("NOT_ENABLED") || m.contains("NOT ENABLED")
+}
+
+fn is_already_enabled_error(msg: &str) -> bool {
+    msg.to_ascii_uppercase().contains("ALREADY_ENABLED")
+}
+
+/// 构造封禁富规则：高优先级（priority=-100）确保排在普通规则之前
+/// 形如：`rule priority="-100" family="ipv4" source address="203.0.113.9" drop`
+pub fn ban_rich_rule(ip: &str, action: BanAction) -> String {
+    let family = if is_ipv6(ip) { "ipv6" } else { "ipv4" };
+    let word = match action {
+        BanAction::Drop => "drop",
+        BanAction::Reject => "reject",
+    };
+    format!(
+        "rule priority=\"-100\" family=\"{}\" source address=\"{}\" {}",
+        family, ip, word
+    )
+}
+
+async fn reload() -> FirewallResult<()> {
+    run("firewall-cmd", &["--reload".to_string()])
+        .await
+        .map(|_| ())
 }
 
 #[async_trait]
@@ -170,6 +194,65 @@ impl Firewall for FirewalldFirewall {
                 other => other,
             })
     }
+
+    async fn apply_ban(&self, ip: &str, action: BanAction) -> FirewallResult<()> {
+        let spec = ban_rich_rule(ip, action);
+        logging::info(format!("[firewalld] ban: {}", spec));
+        match run(
+            "firewall-cmd",
+            &[
+                "--permanent".to_string(),
+                format!("--add-rich-rule={}", spec),
+            ],
+        )
+        .await
+        {
+            Ok(_) => reload().await,
+            Err(e) if is_already_enabled_error(&e.to_string()) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn remove_ban(&self, ip: &str, action: BanAction) -> FirewallResult<()> {
+        let spec = ban_rich_rule(ip, action);
+        logging::info(format!("[firewalld] unban: {}", spec));
+        match run(
+            "firewall-cmd",
+            &[
+                "--permanent".to_string(),
+                format!("--remove-rich-rule={}", spec),
+            ],
+        )
+        .await
+        {
+            Ok(_) => reload().await,
+            Err(e) if is_not_enabled_error(&e.to_string()) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn sync_bans(&self, bans: &[(String, BanAction)]) -> FirewallResult<()> {
+        for (ip, action) in bans {
+            let spec = ban_rich_rule(ip, *action);
+            match run(
+                "firewall-cmd",
+                &[
+                    "--permanent".to_string(),
+                    format!("--add-rich-rule={}", spec),
+                ],
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(e) if is_already_enabled_error(&e.to_string()) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if !bans.is_empty() {
+            reload().await?;
+        }
+        Ok(())
+    }
 }
 
 pub fn parse_target(out: &str) -> Option<Policy> {
@@ -257,5 +340,21 @@ mod tests {
         assert_eq!(parse_target("ACCEPT"), Some(Policy::Allow));
         assert_eq!(parse_target("default"), Some(Policy::Allow));
         assert_eq!(parse_target("???"), None);
+    }
+
+    #[test]
+    fn builds_ban_rich_rules() {
+        assert_eq!(
+            ban_rich_rule("203.0.113.9", BanAction::Drop),
+            "rule priority=\"-100\" family=\"ipv4\" source address=\"203.0.113.9\" drop"
+        );
+        assert_eq!(
+            ban_rich_rule("2001:db8::1", BanAction::Reject),
+            "rule priority=\"-100\" family=\"ipv6\" source address=\"2001:db8::1\" reject"
+        );
+        assert!(is_already_enabled_error(
+            "Error: ALREADY_ENABLED: rule already exists"
+        ));
+        assert!(!is_already_enabled_error("Error: INVALID_RULE"));
     }
 }

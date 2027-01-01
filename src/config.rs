@@ -83,6 +83,20 @@ impl Paths {
         self.data_dir().join("audit").join("audit.jsonl")
     }
 
+    /// fail2ban 配置（阈值、日志路径、白名单等）
+    pub fn fail2ban_config_file(&self) -> PathBuf {
+        self.config_dir().join("fail2ban.json")
+    }
+
+    /// 风险 IP 记录目录（永久保留的风险 IP 与封禁状态）
+    pub fn fail2ban_dir(&self) -> PathBuf {
+        self.data_dir().join("fail2ban")
+    }
+
+    pub fn fail2ban_risk_file(&self) -> PathBuf {
+        self.fail2ban_dir().join("risk.json")
+    }
+
     pub fn log_file(&self) -> PathBuf {
         self.logs_dir().join("app.log")
     }
@@ -103,6 +117,7 @@ impl Paths {
             self.tls_dir(),
             self.data_dir(),
             self.data_dir().join("audit"),
+            self.fail2ban_dir(),
             self.logs_dir(),
             self.run_dir(),
         ] {

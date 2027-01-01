@@ -2,15 +2,17 @@ use async_trait::async_trait;
 
 use super::{command_exists, run, run_raw, Firewall, FirewallResult};
 use crate::logging;
-use crate::models::{Action, Direction, Policy, Protocol, Rule};
+use crate::models::{Action, BanAction, Direction, Policy, Protocol, Rule};
 
 /// iptables / nftables 后端。
 /// 在 INPUT / OUTPUT 上挂载自有链 `FWEB_IN` / `FWEB_OUT`，不影响系统已有规则；
+/// 另有封禁链 `FWEB_BAN` 挂在 INPUT 最前（优先于 `FWEB_IN`），用于 fail2ban 封禁 IP。
 /// 在 nftables 系统上 `iptables` 通常为 iptables-nft 兼容层，因此同样适用。
 pub struct IptablesFirewall;
 
 pub const CHAIN_IN: &str = "FWEB_IN";
 pub const CHAIN_OUT: &str = "FWEB_OUT";
+pub const CHAIN_BAN: &str = "FWEB_BAN";
 
 fn is_ipv6_rule(rule: &Rule) -> bool {
     (rule.source != "any" && rule.source.contains(':'))
@@ -79,6 +81,43 @@ pub fn match_args(rule: &Rule) -> Vec<String> {
     args
 }
 
+/// 根据 IP 地址选择 iptables / ip6tables
+fn ban_binary(ip: &str) -> &'static str {
+    if ip.contains(':') {
+        "ip6tables"
+    } else {
+        "iptables"
+    }
+}
+
+/// 构造封禁规则参数（不含 -A/-D/-C 与链名）：按源地址匹配并丢弃/拒绝
+pub fn ban_args(ip: &str, action: BanAction) -> Vec<String> {
+    let target = match action {
+        BanAction::Drop => "DROP",
+        BanAction::Reject => "REJECT",
+    };
+    vec![
+        "-s".to_string(),
+        ip.to_string(),
+        "-m".to_string(),
+        "comment".to_string(),
+        "--comment".to_string(),
+        format!("fweb-ban:{}", ip),
+        "-j".to_string(),
+        target.to_string(),
+    ]
+}
+
+/// 规则链跳转的插入位置：入站链 `FWEB_IN` 必须排在 `FWEB_BAN` 之后，
+/// 保证封禁优先于任何放行规则（1 号为最前）
+fn jump_insert_position(chain: &str, ban_jump_exists: bool) -> &'static str {
+    if chain == CHAIN_IN && ban_jump_exists {
+        "2"
+    } else {
+        "1"
+    }
+}
+
 fn is_missing_rule_error(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
     m.contains("bad rule")
@@ -99,7 +138,7 @@ async fn ensure_chain(bin: &str, chain: &str) -> FirewallResult<()> {
     let (chain, parent) = parents(chain);
     // 创建链（已存在会失败，忽略）
     let _ = run_raw(bin, &["-N".to_string(), chain.to_string()]).await;
-    // 检查跳转是否存在，不存在则插入到最前
+    // 检查跳转是否存在，不存在则插入（入站链需排在封禁链之后）
     let (exists, _, _) = run_raw(
         bin,
         &[
@@ -111,12 +150,28 @@ async fn ensure_chain(bin: &str, chain: &str) -> FirewallResult<()> {
     )
     .await?;
     if !exists {
+        let ban_jump = if chain == CHAIN_IN {
+            let (has, _, _) = run_raw(
+                bin,
+                &[
+                    "-C".to_string(),
+                    "INPUT".to_string(),
+                    "-j".to_string(),
+                    CHAIN_BAN.to_string(),
+                ],
+            )
+            .await?;
+            has
+        } else {
+            false
+        };
+        let pos = jump_insert_position(chain, ban_jump);
         run(
             bin,
             &[
                 "-I".to_string(),
                 parent.to_string(),
-                "1".to_string(),
+                pos.to_string(),
                 "-j".to_string(),
                 chain.to_string(),
             ],
@@ -124,6 +179,48 @@ async fn ensure_chain(bin: &str, chain: &str) -> FirewallResult<()> {
         .await?;
     }
     Ok(())
+}
+
+/// 确保封禁链 `FWEB_BAN` 存在并挂在 INPUT 最前
+async fn ensure_ban_chain(bin: &str) -> FirewallResult<()> {
+    let _ = run_raw(bin, &["-N".to_string(), CHAIN_BAN.to_string()]).await;
+    let (exists, _, _) = run_raw(
+        bin,
+        &[
+            "-C".to_string(),
+            "INPUT".to_string(),
+            "-j".to_string(),
+            CHAIN_BAN.to_string(),
+        ],
+    )
+    .await?;
+    if !exists {
+        run(
+            bin,
+            &[
+                "-I".to_string(),
+                "INPUT".to_string(),
+                "1".to_string(),
+                "-j".to_string(),
+                CHAIN_BAN.to_string(),
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn remove_ban_jump(bin: &str) {
+    let _ = run_raw(
+        bin,
+        &[
+            "-D".to_string(),
+            "INPUT".to_string(),
+            "-j".to_string(),
+            CHAIN_BAN.to_string(),
+        ],
+    )
+    .await;
 }
 
 async fn remove_jump(bin: &str, chain: &str) {
@@ -266,8 +363,84 @@ impl Firewall for IptablesFirewall {
             } else {
                 remove_jump(bin, CHAIN_IN).await;
                 remove_jump(bin, CHAIN_OUT).await;
+                remove_ban_jump(bin).await;
                 let _ = run_raw(bin, &["-F".to_string(), CHAIN_IN.to_string()]).await;
                 let _ = run_raw(bin, &["-F".to_string(), CHAIN_OUT.to_string()]).await;
+                let _ = run_raw(bin, &["-F".to_string(), CHAIN_BAN.to_string()]).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn apply_ban(&self, ip: &str, action: BanAction) -> FirewallResult<()> {
+        let bin = ban_binary(ip);
+        ensure_ban_chain(bin).await?;
+        let spec = ban_args(ip, action);
+        let (exists, _, _) = run_raw(
+            bin,
+            &[vec!["-C".to_string(), CHAIN_BAN.to_string()], spec.clone()].concat(),
+        )
+        .await?;
+        if exists {
+            return Ok(());
+        }
+        logging::info(format!(
+            "[iptables] ban: {} -A {} {}",
+            bin,
+            CHAIN_BAN,
+            spec.join(" ")
+        ));
+        run(
+            bin,
+            &[vec!["-A".to_string(), CHAIN_BAN.to_string()], spec].concat(),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn remove_ban(&self, ip: &str, action: BanAction) -> FirewallResult<()> {
+        let bin = ban_binary(ip);
+        let spec = ban_args(ip, action);
+        logging::info(format!(
+            "[iptables] unban: {} -D {} {}",
+            bin,
+            CHAIN_BAN,
+            spec.join(" ")
+        ));
+        match run(
+            bin,
+            &[vec!["-D".to_string(), CHAIN_BAN.to_string()], spec].concat(),
+        )
+        .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if is_missing_rule_error(&e.to_string()) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn sync_bans(&self, bans: &[(String, BanAction)]) -> FirewallResult<()> {
+        for bin in ["iptables", "ip6tables"] {
+            if !command_exists(bin) {
+                continue;
+            }
+            let family_v6 = bin == "ip6tables";
+            let bin_bans: Vec<&(String, BanAction)> = bans
+                .iter()
+                .filter(|(ip, _)| ip.contains(':') == family_v6)
+                .collect();
+            if bin_bans.is_empty() {
+                continue;
+            }
+            ensure_ban_chain(bin).await?;
+            let _ = run_raw(bin, &["-F".to_string(), CHAIN_BAN.to_string()]).await;
+            for (ip, action) in bin_bans {
+                let spec = ban_args(ip, *action);
+                run(
+                    bin,
+                    &[vec!["-A".to_string(), CHAIN_BAN.to_string()], spec].concat(),
+                )
+                .await?;
             }
         }
         Ok(())
@@ -430,5 +603,44 @@ mod tests {
             "iptables: Bad rule (does a matching rule exist in that chain?)."
         ));
         assert!(!is_missing_rule_error("iptables: Permission denied"));
+    }
+
+    #[test]
+    fn builds_ban_args_for_v4_and_v6() {
+        assert_eq!(
+            ban_args("203.0.113.9", BanAction::Drop),
+            vec![
+                "-s",
+                "203.0.113.9",
+                "-m",
+                "comment",
+                "--comment",
+                "fweb-ban:203.0.113.9",
+                "-j",
+                "DROP"
+            ]
+        );
+        assert_eq!(
+            ban_args("2001:db8::1", BanAction::Reject),
+            vec![
+                "-s",
+                "2001:db8::1",
+                "-m",
+                "comment",
+                "--comment",
+                "fweb-ban:2001:db8::1",
+                "-j",
+                "REJECT"
+            ]
+        );
+        assert_eq!(ban_binary("203.0.113.9"), "iptables");
+        assert_eq!(ban_binary("2001:db8::1"), "ip6tables");
+    }
+
+    #[test]
+    fn ban_jump_orders_before_inbound_chain() {
+        assert_eq!(jump_insert_position(CHAIN_IN, false), "1");
+        assert_eq!(jump_insert_position(CHAIN_IN, true), "2");
+        assert_eq!(jump_insert_position(CHAIN_OUT, true), "1");
     }
 }

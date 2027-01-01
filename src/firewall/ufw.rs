@@ -2,10 +2,48 @@ use async_trait::async_trait;
 
 use super::{run, Firewall, FirewallResult};
 use crate::logging;
-use crate::models::{Action, Direction, Policy, Protocol, Rule};
+use crate::models::{Action, BanAction, Direction, Policy, Protocol, Rule};
 
 /// UFW 后端：通过 `ufw` 命令行管理规则
 pub struct UfwFirewall;
+
+fn ban_word(action: BanAction) -> &'static str {
+    match action {
+        // ufw 的 deny 表示静默丢弃
+        BanAction::Drop => "deny",
+        BanAction::Reject => "reject",
+    }
+}
+
+/// 构造封禁参数：插入到规则最前，保证封禁优先于已有放行规则
+/// 形如：`insert 1 deny from 203.0.113.9 comment fweb-ban:203.0.113.9`
+pub fn ban_args(ip: &str, action: BanAction) -> Vec<String> {
+    vec![
+        "insert".to_string(),
+        "1".to_string(),
+        ban_word(action).to_string(),
+        "from".to_string(),
+        ip.to_string(),
+        "comment".to_string(),
+        format!("fweb-ban:{}", ip),
+    ]
+}
+
+/// 构造解封参数：`--force delete deny from 203.0.113.9`
+pub fn ban_delete_args(ip: &str, action: BanAction) -> Vec<String> {
+    vec![
+        "--force".to_string(),
+        "delete".to_string(),
+        ban_word(action).to_string(),
+        "from".to_string(),
+        ip.to_string(),
+    ]
+}
+
+fn is_missing_rule_error(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("could not delete non-existent rule") || m.contains("not found")
+}
 
 fn action_word(action: Action) -> &'static str {
     match action {
@@ -111,15 +149,8 @@ impl Firewall for UfwFirewall {
         logging::info(format!("[ufw] remove: ufw {}", args.join(" ")));
         match run("ufw", &args).await {
             Ok(_) => Ok(()),
-            Err(e) => {
-                let msg = e.to_string().to_ascii_lowercase();
-                // 规则已不存在时视为删除成功
-                if msg.contains("could not delete non-existent rule") || msg.contains("not found") {
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            }
+            Err(e) if is_missing_rule_error(&e.to_string()) => Ok(()),
+            Err(e) => Err(e),
         }
     }
 
@@ -149,6 +180,29 @@ impl Firewall for UfwFirewall {
         let args = vec!["--force".to_string(), action.to_string()];
         logging::info(format!("[ufw] set_enabled: ufw {}", args.join(" ")));
         run("ufw", &args).await.map(|_| ())
+    }
+
+    async fn apply_ban(&self, ip: &str, action: BanAction) -> FirewallResult<()> {
+        let args = ban_args(ip, action);
+        logging::info(format!("[ufw] ban: ufw {}", args.join(" ")));
+        run("ufw", &args).await.map(|_| ())
+    }
+
+    async fn remove_ban(&self, ip: &str, action: BanAction) -> FirewallResult<()> {
+        let args = ban_delete_args(ip, action);
+        logging::info(format!("[ufw] unban: ufw {}", args.join(" ")));
+        match run("ufw", &args).await {
+            Ok(_) => Ok(()),
+            Err(e) if is_missing_rule_error(&e.to_string()) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn sync_bans(&self, bans: &[(String, BanAction)]) -> FirewallResult<()> {
+        for (ip, action) in bans {
+            self.apply_ban(ip, *action).await?;
+        }
+        Ok(())
     }
 }
 
@@ -265,5 +319,41 @@ mod tests {
             (Some(Policy::Allow), Some(Policy::Deny))
         );
         assert_eq!(parse_policies("no default here"), (None, None));
+    }
+
+    #[test]
+    fn builds_ban_and_unban_args() {
+        assert_eq!(
+            ban_args("203.0.113.9", BanAction::Drop),
+            vec![
+                "insert",
+                "1",
+                "deny",
+                "from",
+                "203.0.113.9",
+                "comment",
+                "fweb-ban:203.0.113.9"
+            ]
+        );
+        assert_eq!(
+            ban_args("2001:db8::1", BanAction::Reject),
+            vec![
+                "insert",
+                "1",
+                "reject",
+                "from",
+                "2001:db8::1",
+                "comment",
+                "fweb-ban:2001:db8::1"
+            ]
+        );
+        assert_eq!(
+            ban_delete_args("203.0.113.9", BanAction::Drop),
+            vec!["--force", "delete", "deny", "from", "203.0.113.9"]
+        );
+        assert!(is_missing_rule_error(
+            "ERROR: Could not delete non-existent rule"
+        ));
+        assert!(!is_missing_rule_error("ERROR: Permission denied"));
     }
 }
